@@ -497,6 +497,7 @@ exports.signin = async (req, res) => {
             can_approve_leave: userRole ? (userRole.can_approve_leave || 'none') : 'none',
             can_approve_onduty: userRole ? (userRole.can_approve_onduty || 'none') : 'none',
             can_approve_timeoff: userRole ? (userRole.can_approve_timeoff || 'none') : 'none',
+            can_manage_schedule: userRole ? (userRole.can_manage_schedule || 'none') : 'none',
             can_access_attendance_portal: userRole ? (userRole.can_access_attendance_portal == true) : false,
             gender: isServiceAccount ? null : user.gender,
             work_mode: isServiceAccount ? 'Office' : normalizeWorkMode(user.work_mode),
@@ -1015,6 +1016,7 @@ exports.getMe = async (req, res) => {
                 can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
                 can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
                 can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+                can_manage_schedule: roleActive ? (roleObj.can_manage_schedule || 'none') : 'none',
                 can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
             });
         }
@@ -1042,6 +1044,7 @@ exports.getMe = async (req, res) => {
             can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
             can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
             can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+            can_manage_schedule: roleActive ? (roleObj.can_manage_schedule || 'none') : 'none',
             can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
         });
     } catch (err) {

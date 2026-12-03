@@ -235,6 +235,7 @@ exports.getTerminalStatus = async (req, res) => {
             can_approve_leave: roleObj ? (roleObj.can_approve_leave || 'none') : 'none',
             can_approve_onduty: roleObj ? (roleObj.can_approve_onduty || 'none') : 'none',
             can_approve_timeoff: roleObj ? (roleObj.can_approve_timeoff || 'none') : 'none',
+            can_manage_schedule: roleObj ? (roleObj.can_manage_schedule || 'none') : 'none',
             can_access_attendance_portal: canAccessAttendancePortal
         });
     } catch (err) {
