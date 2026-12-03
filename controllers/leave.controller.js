@@ -661,9 +661,13 @@ exports.getManageableRequests = async (req, res) => {
         const currentUser = await Staff.findByPk(req.userId);
         const Role = db.roles;
         const userRole = currentUser?.role ? await Role.findByPk(currentUser.role) : null;
-        const canApproveAllLeave = userRole && userRole.can_approve_leave === 'all';
-        const canApproveAllOnDuty = userRole && userRole.can_approve_onduty === 'all';
-        const canApproveAllTimeOff = userRole && userRole.can_approve_timeoff === 'all';
+        const roleActive = userRole && userRole.active !== false;
+        const hasLeaveApproval = roleActive && (userRole.can_approve_leave === 'subordinates' || userRole.can_approve_leave === 'all');
+        const hasOnDutyApproval = roleActive && (userRole.can_approve_onduty === 'subordinates' || userRole.can_approve_onduty === 'all');
+        const hasTimeOffApproval = roleActive && (userRole.can_approve_timeoff === 'subordinates' || userRole.can_approve_timeoff === 'all');
+        const canApproveAllLeave = roleActive && userRole.can_approve_leave === 'all';
+        const canApproveAllOnDuty = roleActive && userRole.can_approve_onduty === 'all';
+        const canApproveAllTimeOff = roleActive && userRole.can_approve_timeoff === 'all';
 
         // Get subordinates (direct reportees) for filtering
         let subordinates = await Staff.findAll({
@@ -697,7 +701,7 @@ exports.getManageableRequests = async (req, res) => {
         let leaveWhere = { status: status };
 
         // Determine which staff to use for leave requests based on permission
-        const leaveStaffList = canApproveAllLeave ? allStaff : subordinates;
+        const leaveStaffList = !hasLeaveApproval ? [] : (canApproveAllLeave ? allStaff : subordinates);
         const leaveStaffIds = leaveStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -744,7 +748,7 @@ exports.getManageableRequests = async (req, res) => {
         }
 
         // Determine which staff to use for on-duty requests based on permission
-        const onDutyStaffList = canApproveAllOnDuty ? allStaff : subordinates;
+        const onDutyStaffList = !hasOnDutyApproval ? [] : (canApproveAllOnDuty ? allStaff : subordinates);
         const onDutyStaffIds = onDutyStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -839,7 +843,7 @@ exports.getManageableRequests = async (req, res) => {
         const timeOffWhere = { status: status };
 
         // Determine which staff to use for time-off requests based on permission
-        const timeOffStaffList = canApproveAllTimeOff ? allStaff : subordinates;
+        const timeOffStaffList = !hasTimeOffApproval ? [] : (canApproveAllTimeOff ? allStaff : subordinates);
         const timeOffStaffIds = timeOffStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -915,6 +919,13 @@ exports.getManageableRequests = async (req, res) => {
         res.status(200).send({
             items: paginatedItems,
             manageableStaff: manageableStaff, // For frontend filtering
+            permissions: {
+                role: currentUser?.role || null,
+                hierarchy_level: roleActive ? userRole.hierarchy_level : null,
+                can_approve_leave: roleActive ? (userRole.can_approve_leave || 'none') : 'none',
+                can_approve_onduty: roleActive ? (userRole.can_approve_onduty || 'none') : 'none',
+                can_approve_timeoff: roleActive ? (userRole.can_approve_timeoff || 'none') : 'none'
+            },
             pagination: {
                 currentPage: page,
                 pageSize: limit,

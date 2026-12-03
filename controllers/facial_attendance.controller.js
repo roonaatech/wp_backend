@@ -218,9 +218,10 @@ exports.getTerminalStatus = async (req, res) => {
         }
 
         let canAccessAttendancePortal = false;
+        let roleObj = null;
         if (user.role) {
-            const role = await Role.findByPk(user.role);
-            if (role && (role.can_access_attendance_portal == true || role.can_access_attendance_portal === true)) {
+            roleObj = await Role.findByPk(user.role);
+            if (roleObj && (roleObj.can_access_attendance_portal == true || roleObj.can_access_attendance_portal === true)) {
                 canAccessAttendancePortal = true;
             }
         }
@@ -229,6 +230,11 @@ exports.getTerminalStatus = async (req, res) => {
             isRegistered: true,
             registeredAt: null,
             faceImagePath: null,
+            role: user.role,
+            hierarchy_level: roleObj ? roleObj.hierarchy_level : null,
+            can_approve_leave: roleObj ? (roleObj.can_approve_leave || 'none') : 'none',
+            can_approve_onduty: roleObj ? (roleObj.can_approve_onduty || 'none') : 'none',
+            can_approve_timeoff: roleObj ? (roleObj.can_approve_timeoff || 'none') : 'none',
             can_access_attendance_portal: canAccessAttendancePortal
         });
     } catch (err) {

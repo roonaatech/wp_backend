@@ -493,6 +493,10 @@ exports.signin = async (req, res) => {
             lastname: isServiceAccount ? '' : user.lastname,
             email: user.email,
             role: userRoleId,
+            hierarchy_level: userRole ? userRole.hierarchy_level : null,
+            can_approve_leave: userRole ? (userRole.can_approve_leave || 'none') : 'none',
+            can_approve_onduty: userRole ? (userRole.can_approve_onduty || 'none') : 'none',
+            can_approve_timeoff: userRole ? (userRole.can_approve_timeoff || 'none') : 'none',
             can_access_attendance_portal: userRole ? (userRole.can_access_attendance_portal == true) : false,
             gender: isServiceAccount ? null : user.gender,
             work_mode: isServiceAccount ? 'Office' : normalizeWorkMode(user.work_mode),
@@ -986,5 +990,62 @@ exports.verifyPassword = async (req, res) => {
     } catch (err) {
         console.error("Error verifying password:", err);
         return res.status(500).send({ success: false, message: err.message });
+    }
+};
+
+/**
+ * Return the currently authenticated user's live role and permissions from Settings.
+ * GET /api/auth/me
+ */
+exports.getMe = async (req, res) => {
+    try {
+        if (req.isServiceAccount) {
+            const account = await db.service_accounts.findByPk(req.userId);
+            if (!account || !account.active) {
+                return res.status(404).send({ message: "Service account not found or inactive." });
+            }
+            const roleObj = account.role_id ? await Role.findByPk(account.role_id) : null;
+            const roleActive = roleObj && roleObj.active !== false;
+            return res.status(200).send({
+                id: account.id,
+                isServiceAccount: true,
+                role: account.role_id || null,
+                role_name: roleActive ? (roleObj.display_name || roleObj.name) : null,
+                hierarchy_level: roleActive ? roleObj.hierarchy_level : null,
+                can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
+                can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
+                can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+                can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
+            });
+        }
+
+        const user = await TblStaff.findByPk(req.userId, {
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'role', 'active', 'work_mode', 'hybrid_office_days']
+        });
+        if (!user || user.active == 0 || user.active === false || user.active === '0') {
+            return res.status(404).send({ message: "User not found or inactive." });
+        }
+
+        const roleObj = user.role ? await Role.findByPk(user.role) : null;
+        const roleActive = roleObj && roleObj.active !== false;
+
+        return res.status(200).send({
+            id: user.staffid,
+            staffid: user.staffid,
+            firstname: user.firstname,
+            lastname: user.lastname,
+            email: user.email,
+            isServiceAccount: false,
+            role: user.role || null,
+            role_name: roleActive ? (roleObj.display_name || roleObj.name) : null,
+            hierarchy_level: roleActive ? roleObj.hierarchy_level : null,
+            can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
+            can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
+            can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+            can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
+        });
+    } catch (err) {
+        console.error("Error in getMe:", err);
+        return res.status(500).send({ message: err.message });
     }
 };
