@@ -12,6 +12,15 @@ const verifyToken = (req, res, next) => {
 
     jwt.verify(token, config.JWT_SECRET, (err, decoded) => {
         if (err) {
+            // Service accounts never expire: if an older token expired, still accept it if decoded signature was valid
+            if (err.name === 'TokenExpiredError') {
+                const decodedUnsafe = jwt.decode(token);
+                if (decodedUnsafe && decodedUnsafe.isServiceAccount) {
+                    req.userId = decodedUnsafe.id;
+                    req.isServiceAccount = true;
+                    return next();
+                }
+            }
             return res.status(401).send({
                 message: "Unauthorized!"
             });
@@ -109,6 +118,35 @@ const isAdmin = async (req, res, next) => {
 };
 
 /**
+ * Middleware to check if user has Admin or higher hierarchy role (Super Admin = 0, Admin = 1)
+ */
+const isAdminOrAbove = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        // Hierarchy level 0 = Super Admin, 1 = Admin
+        if (role.hierarchy_level !== null && role.hierarchy_level !== undefined && role.hierarchy_level <= 1) {
+            req.callerRole = role;
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "Require Admin or Super Admin Role!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+
+/**
  * Middleware to check if user can access webapp
  * Based on role hierarchy or any management/approval permissions
  * NOTE: Legacy admin flag has been deprecated - all permissions are now role-based
@@ -145,6 +183,32 @@ const canAccessWebApp = async (req, res, next) => {
 };
 
 /**
+ * Middleware to check if user can view dashboard items
+ */
+const canViewDashboard = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (role.can_view_dashboard === true || role.can_view_dashboard == 1 || role.can_view_dashboard === 'true') {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to view dashboard items!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+/**
  * Middleware to check if user can manage leave types
  * NOTE: Legacy admin flag has been deprecated - all permissions are now role-based
  */
@@ -162,6 +226,32 @@ const canManageLeaveTypes = async (req, res, next) => {
 
         res.status(403).send({
             message: "You don't have permission to manage leave types!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+/**
+ * Middleware to check if user can manage holidays
+ */
+const canManageHolidays = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (role.can_manage_holidays == true) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to manage holidays!"
         });
     } catch (error) {
         console.error('Auth middleware error:', error);
@@ -292,6 +382,56 @@ const canManageOnboarding = async (req, res, next) => {
     }
 };
 
+const canManageOnboardingOrUsers = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (
+            role.can_manage_onboarding === true ||
+            role.can_manage_users === 'all' ||
+            role.can_manage_users === 'subordinates'
+        ) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to edit employee profiles!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+const canManageManualAttendance = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (role.can_manage_manual_attendance === true || role.hierarchy_level <= 1) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to manage manual attendance!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
 /**
  * Middleware to check if user can view users (read-only access)
  * Allows access if user has can_view_users OR can_manage_users permission
@@ -315,6 +455,60 @@ const canViewUsers = async (req, res, next) => {
 
         res.status(403).send({
             message: "You don't have permission to view users!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+const canViewLeaveBalance = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (
+            (role.can_view_users && role.can_view_users !== 'none') ||
+            (role.can_manage_users && role.can_manage_users !== 'none') ||
+            (role.can_approve_leave && role.can_approve_leave !== 'none') ||
+            (role.can_approve_onduty && role.can_approve_onduty !== 'none') ||
+            (role.can_approve_timeoff && role.can_approve_timeoff !== 'none')
+        ) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to view user leave balance!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+const canViewChangeHistory = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        const perm = role.can_view_change_history;
+        if (perm === 'all' || perm === 'subordinates') {
+            req.changeHistoryPermission = perm;
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to view staff change history!"
         });
     } catch (error) {
         console.error('Auth middleware error:', error);
@@ -423,7 +617,7 @@ const canAccessAttendancePortal = async (req, res, next) => {
             return res.status(403).send({ message: "User or Role not found or account is inactive." });
         }
 
-        if (role.can_access_attendance_portal == true) {
+        if (role.can_access_attendance_portal == true || role.can_access_kiosk == true) {
             next();
             return;
         }
@@ -437,6 +631,7 @@ const canAccessAttendancePortal = async (req, res, next) => {
         });
     }
 };
+
 
 const canViewAttendanceReport = async (req, res, next) => {
     try {
@@ -460,6 +655,78 @@ const canViewAttendanceReport = async (req, res, next) => {
     }
 };
 
+const canEditAttendance = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        // Check explicit can_edit_attendance first if defined
+        if (role.can_edit_attendance !== undefined && role.can_edit_attendance !== null) {
+            if (role.can_edit_attendance === 'all' || role.can_edit_attendance === 'subordinates') {
+                req.attendanceEditScope = role.can_edit_attendance;
+                next();
+                return;
+            }
+            return res.status(403).send({
+                message: "You don't have permission to edit attendance records!"
+            });
+        }
+
+        // Legacy fallback only if can_edit_attendance is unconfigured
+        if (role.can_manage_attendance === 'all' || role.can_manage_attendance === 'subordinates') {
+            req.attendanceEditScope = role.can_manage_attendance;
+            next();
+            return;
+        }
+        res.status(403).send({
+            message: "You don't have permission to edit attendance records!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+const canDeleteAttendance = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        // Check explicit can_delete_attendance first if defined
+        if (role.can_delete_attendance !== undefined && role.can_delete_attendance !== null) {
+            if (role.can_delete_attendance === 'all' || role.can_delete_attendance === 'subordinates') {
+                req.attendanceDeleteScope = role.can_delete_attendance;
+                next();
+                return;
+            }
+            return res.status(403).send({
+                message: "You don't have permission to delete attendance records!"
+            });
+        }
+
+        // Legacy fallback only if can_delete_attendance is unconfigured
+        if (role.can_manage_attendance === 'all' || role.can_manage_attendance === 'subordinates') {
+            req.attendanceDeleteScope = role.can_manage_attendance;
+            next();
+            return;
+        }
+        res.status(403).send({
+            message: "You don't have permission to delete attendance records!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
 const canManageAttendance = async (req, res, next) => {
     try {
         const role = await getRoleForRequest(req);
@@ -467,7 +734,18 @@ const canManageAttendance = async (req, res, next) => {
             return res.status(403).send({ message: "User or Role not found or account is inactive." });
         }
 
-        if (role.can_manage_attendance === 'all' || role.can_manage_attendance === 'subordinates') {
+        const hasEdit = role.can_edit_attendance === 'all' || role.can_edit_attendance === 'subordinates';
+        const hasDelete = role.can_delete_attendance === 'all' || role.can_delete_attendance === 'subordinates';
+        const explicitConfigured = (role.can_edit_attendance !== undefined && role.can_edit_attendance !== null) ||
+                                   (role.can_delete_attendance !== undefined && role.can_delete_attendance !== null);
+
+        if (hasEdit || hasDelete) {
+            next();
+            return;
+        }
+
+        // Only fall back to legacy if neither edit nor delete was explicitly defined
+        if (!explicitConfigured && (role.can_manage_attendance === 'all' || role.can_manage_attendance === 'subordinates')) {
             next();
             return;
         }
@@ -554,15 +832,22 @@ const authJwt = {
     verifyToken: verifyToken,
     isManagerOrAdmin: isManagerOrAdmin,
     isAdmin: isAdmin,
+    isAdminOrAbove: isAdminOrAbove,
     canAccessWebApp: canAccessWebApp,
+    canViewDashboard: canViewDashboard,
     canManageLeaveTypes: canManageLeaveTypes,
+    canManageHolidays: canManageHolidays,
     canViewActivities: canViewActivities,
     canManageRoles: canManageRoles,
     canManageEmailSettings: canManageEmailSettings,
     canManageUsers: canManageUsers,
     canManageServiceAccounts: canManageServiceAccounts,
     canManageOnboarding: canManageOnboarding,
+    canManageOnboardingOrUsers: canManageOnboardingOrUsers,
+    canManageManualAttendance: canManageManualAttendance,
     canViewUsers: canViewUsers,
+    canViewLeaveBalance: canViewLeaveBalance,
+    canViewChangeHistory: canViewChangeHistory,
     canViewReports: canViewReports,
     canManageActiveOnDuty: canManageActiveOnDuty,
     canManageSchedule: canManageSchedule,
@@ -570,6 +855,8 @@ const authJwt = {
     canAccessAttendancePortal: canAccessAttendancePortal,
     canViewAttendanceReport: canViewAttendanceReport,
     canManageAttendance: canManageAttendance,
+    canEditAttendance: canEditAttendance,
+    canDeleteAttendance: canDeleteAttendance,
     canViewBirthdays: canViewBirthdays,
     canViewAnniversaries: canViewAnniversaries,
     canManageSystemSettings: async (req, res, next) => {
@@ -577,6 +864,63 @@ const authJwt = {
             const role = await getRoleForRequest(req);
             if (!role) {
                 return res.status(403).send({ message: "User or Role not found or account is inactive." });
+            }
+
+            if (role.can_manage_system_settings === 'all') {
+                next();
+                return;
+            }
+
+            res.status(403).send({
+                message: "You don't have permission to manage system settings!"
+            });
+        } catch (error) {
+            console.error('Auth middleware error:', error);
+            return res.status(500).send({
+                message: "Unable to validate User role!"
+            });
+        }
+    },
+    canManageModules: async (req, res, next) => {
+        try {
+            const role = await getRoleForRequest(req);
+            if (!role) {
+                return res.status(403).send({ message: "User or Role not found or account is inactive." });
+            }
+
+            if (role.can_manage_modules == true) {
+                next();
+                return;
+            }
+
+            res.status(403).send({
+                message: "You don't have permission to manage module configuration!"
+            });
+        } catch (error) {
+            console.error('Auth middleware error:', error);
+            return res.status(500).send({
+                message: "Unable to validate User role!"
+            });
+        }
+    },
+    canManageSystemSettingsOrModules: async (req, res, next) => {
+        try {
+            const role = await getRoleForRequest(req);
+            if (!role) {
+                return res.status(403).send({ message: "User or Role not found or account is inactive." });
+            }
+
+            const { key, category } = req.body || {};
+            const isModule = category === 'modules' || (key && key.startsWith('module_'));
+
+            if (isModule) {
+                if (role.can_manage_modules == true) {
+                    next();
+                    return;
+                }
+                return res.status(403).send({
+                    message: "You don't have permission to manage module configuration!"
+                });
             }
 
             if (role.can_manage_system_settings === 'all') {

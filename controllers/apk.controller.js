@@ -3,6 +3,7 @@ const ApkVersion = db.apk_versions;
 const User = db.user;
 const fs = require("fs");
 const path = require("path");
+const { logActivity, getClientIp, getUserAgent } = require("../utils/activity.logger");
 
 // Try to load app-info-parser, but gracefully handle if not installed
 let AppInfoParser;
@@ -126,6 +127,17 @@ exports.uploadApk = async (req, res) => {
             is_visible: is_visible === 'true' || is_visible === true
         });
 
+        await logActivity({
+            admin_id: req.userId,
+            action: 'CREATE',
+            entity: 'ApkVersion',
+            entity_id: apk.id,
+            description: `Uploaded APK release version ${version}`,
+            new_values: { version, filename: req.file.filename, is_visible: apk.is_visible, release_notes },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
         res.status(200).send({
             message: "APK uploaded successfully!",
             apk: apk
@@ -157,8 +169,17 @@ exports.getAllApks = async (req, res) => {
 
         const totalPages = Math.ceil(count / limit);
 
+        // Size is read from the stored file so existing versions show it too (null if the file is missing)
+        const data = await Promise.all(apks.map(async (apk) => {
+            let fileSize = null;
+            try {
+                fileSize = (await fs.promises.stat(path.resolve(apk.filepath))).size;
+            } catch (_) {}
+            return { ...apk.toJSON(), file_size: fileSize };
+        }));
+
         res.status(200).send({
-            data: apks,
+            data,
             pagination: {
                 currentPage: page,
                 totalPages: totalPages,
@@ -257,6 +278,17 @@ exports.deleteApk = async (req, res) => {
         }
 
         await apk.destroy();
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'DELETE',
+            entity: 'ApkVersion',
+            entity_id: id,
+            description: `Deleted APK release version ${apk.version}`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
         res.status(200).send({ message: "APK deleted successfully!" });
     } catch (err) {
         res.status(500).send({
@@ -277,6 +309,17 @@ exports.updateVisibility = async (req, res) => {
 
         apk.is_visible = is_visible;
         await apk.save();
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'ApkVersion',
+            entity_id: apk.id,
+            description: `Updated APK version ${apk.version} visibility to ${is_visible ? 'Visible' : 'Hidden'}`,
+            new_values: { is_visible },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
 
         res.status(200).send({ message: "Visibility updated successfully!" });
     } catch (err) {
@@ -303,6 +346,17 @@ exports.updateReleaseNotes = async (req, res) => {
         apk.release_notes = release_notes;
         await apk.save();
 
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'ApkVersion',
+            entity_id: apk.id,
+            description: `Updated release notes for APK version ${apk.version}`,
+            new_values: { release_notes },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
         res.status(200).send({
             message: "Release notes updated successfully!",
             apk: apk
@@ -317,12 +371,13 @@ exports.updateReleaseNotes = async (req, res) => {
 // Helper function to compare version strings (e.g., "1.0.0+1" vs "1.0.1+2")
 // Supports formats: "1.0.0", "1.0.0+7", "1.3.0+8"
 const compareVersions = (v1, v2) => {
+    if (!v1 || !v2) return 0;
     // Parse version and build number (e.g., "1.3.0+7" -> { version: "1.3.0", build: 7 })
     const parseVersion = (v) => {
-        const [versionPart, buildPart] = v.split('+');
+        const [versionPart, buildPart] = String(v).trim().split('+');
         return {
-            version: versionPart,
-            build: buildPart ? parseInt(buildPart, 10) : 0
+            version: (versionPart || '0').trim(),
+            build: buildPart ? parseInt(buildPart.trim(), 10) : 0
         };
     };
     
@@ -330,8 +385,8 @@ const compareVersions = (v1, v2) => {
     const parsed2 = parseVersion(v2);
     
     // Compare semantic version parts first
-    const parts1 = parsed1.version.split('.').map(Number);
-    const parts2 = parsed2.version.split('.').map(Number);
+    const parts1 = parsed1.version.split('.').map(n => parseInt(n, 10) || 0);
+    const parts2 = parsed2.version.split('.').map(n => parseInt(n, 10) || 0);
     
     // Ensure both arrays have the same length
     const maxLength = Math.max(parts1.length, parts2.length);

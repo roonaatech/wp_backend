@@ -2,6 +2,25 @@ const db = require("../models");
 const ActivityLog = db.activity_logs;
 const User = db.user;
 const { Op } = require("sequelize");
+const { detectDeviceFromActivity } = require("../utils/activity.logger");
+const timezoneUtil = require("../utils/timezone.util");
+
+/**
+ * Helper to build createdAt date range filter in application timezone
+ */
+const buildCreatedAtFilter = (startDate, endDate, tz) => {
+    if (!startDate && !endDate) return null;
+    const filter = {};
+    if (startDate) {
+        const [startUTC] = timezoneUtil.getUTCBounds(startDate, tz);
+        filter[Op.gte] = startUTC;
+    }
+    if (endDate) {
+        const [, endUTC] = timezoneUtil.getUTCBounds(endDate, tz);
+        filter[Op.lte] = endUTC;
+    }
+    return filter;
+};
 
 /**
  * Helper function to get subordinate user IDs
@@ -41,23 +60,35 @@ exports.getAllActivities = async (req, res) => {
 
         if (action) where.action = action;
         if (entity) where.entity = entity;
-        if (admin_id) where.admin_id = parseInt(admin_id);
-        if (affected_user_id) where.affected_user_id = parseInt(affected_user_id);
-
-        // Handle date filtering - convert to UTC ISO format for reliable comparison
-        if (startDate || endDate) {
-            where.createdAt = {};
-            if (startDate) {
-                // Parse as local date and convert to start of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T00:00:00Z
-                const startISO = startDate + 'T00:00:00Z';
-                where.createdAt[db.Sequelize.Op.gte] = new Date(startISO);
+        if (admin_id && affected_user_id) {
+            where.admin_id = parseInt(admin_id);
+            where.affected_user_id = parseInt(affected_user_id);
+        } else if (admin_id) {
+            const targetId = parseInt(admin_id);
+            if (where[Op.or]) {
+                where[Op.and] = where[Op.and] || [];
+                where[Op.and].push({
+                    [Op.or]: [
+                        { admin_id: targetId },
+                        { affected_user_id: targetId }
+                    ]
+                });
+            } else {
+                where[Op.or] = [
+                    { admin_id: targetId },
+                    { affected_user_id: targetId }
+                ];
             }
-            if (endDate) {
-                // Parse as local date and convert to end of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T23:59:59.999Z
-                const endISO = endDate + 'T23:59:59.999Z';
-                where.createdAt[db.Sequelize.Op.lte] = new Date(endISO);
+        } else if (affected_user_id) {
+            where.affected_user_id = parseInt(affected_user_id);
+        }
+
+        // Handle date filtering - convert to application timezone bounds for reliable comparison
+        if (startDate || endDate) {
+            const tz = await timezoneUtil.getAppTimezone();
+            const dateFilter = buildCreatedAtFilter(startDate, endDate, tz);
+            if (dateFilter) {
+                where.createdAt = dateFilter;
             }
         }
 
@@ -124,19 +155,29 @@ exports.getActivitySummary = async (req, res) => {
             ];
         }
 
-        if (startDate || endDate) {
-            where.createdAt = {};
-            if (startDate) {
-                // Parse as local date and convert to start of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T00:00:00Z
-                const startISO = startDate + 'T00:00:00Z';
-                where.createdAt[db.Sequelize.Op.gte] = new Date(startISO);
+        if (req.query.admin_id) {
+            const targetId = parseInt(req.query.admin_id);
+            if (where[Op.or]) {
+                where[Op.and] = where[Op.and] || [];
+                where[Op.and].push({
+                    [Op.or]: [
+                        { admin_id: targetId },
+                        { affected_user_id: targetId }
+                    ]
+                });
+            } else {
+                where[Op.or] = [
+                    { admin_id: targetId },
+                    { affected_user_id: targetId }
+                ];
             }
-            if (endDate) {
-                // Parse as local date and convert to end of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T23:59:59.999Z
-                const endISO = endDate + 'T23:59:59.999Z';
-                where.createdAt[db.Sequelize.Op.lte] = new Date(endISO);
+        }
+
+        if (startDate || endDate) {
+            const tz = await timezoneUtil.getAppTimezone();
+            const dateFilter = buildCreatedAtFilter(startDate, endDate, tz);
+            if (dateFilter) {
+                where.createdAt = dateFilter;
             }
         }
 
@@ -163,8 +204,11 @@ exports.getActivitySummary = async (req, res) => {
         });
 
         // Get top users
-        const topUsers = await ActivityLog.findAll({
-            where,
+        const topUsersRaw = await ActivityLog.findAll({
+            where: {
+                ...where,
+                admin_id: { [Op.ne]: null }
+            },
             attributes: [
                 'admin_id',
                 [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']
@@ -175,12 +219,48 @@ exports.getActivitySummary = async (req, res) => {
             raw: true
         });
 
+        const adminIds = topUsersRaw.map(u => u.admin_id).filter(Boolean);
+        const usersList = adminIds.length > 0 ? await User.findAll({
+            where: { staffid: { [Op.in]: adminIds } },
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'role'],
+            raw: true
+        }) : [];
+
+        const userMap = {};
+        usersList.forEach(u => { userMap[u.staffid] = u; });
+
+        const topUsers = topUsersRaw.map(u => ({
+            admin_id: u.admin_id,
+            count: parseInt(u.count, 10),
+            user: userMap[u.admin_id] || null
+        }));
+
+        // Calculate core write, update, delete counts
+        let writeCount = 0;
+        let updateCount = 0;
+        let deleteCount = 0;
+        let approvalCount = 0;
+
+        actionCounts.forEach(item => {
+            const cnt = parseInt(item.count, 10) || 0;
+            if (item.action === 'CREATE') writeCount += cnt;
+            else if (item.action === 'UPDATE' || item.action === 'UPDATE_PROFILE') updateCount += cnt;
+            else if (item.action === 'DELETE') deleteCount += cnt;
+            else if (item.action === 'APPROVE' || item.action === 'REJECT') approvalCount += cnt;
+        });
+
         return res.status(200).json({
             success: true,
             data: {
                 actionCounts,
                 entityCounts,
-                topUsers
+                topUsers,
+                crudSummary: {
+                    writeCount,
+                    updateCount,
+                    deleteCount,
+                    approvalCount
+                }
             }
         });
     } catch (error) {
@@ -199,7 +279,7 @@ exports.getActivitySummary = async (req, res) => {
 exports.getUserActivityHistory = async (req, res) => {
     try {
         const { userId } = req.params;
-        const { page = 1, limit = 20 } = req.query;
+        const { page = 1, limit = 20, startDate, endDate } = req.query;
 
         // Check if user has permission to view this user's activities
         if (req.activityPermission === 'subordinates') {
@@ -215,13 +295,23 @@ exports.getUserActivityHistory = async (req, res) => {
 
         const offset = (parseInt(page) - 1) * parseInt(limit);
 
+        const where = {
+            [db.Sequelize.Op.or]: [
+                { admin_id: parseInt(userId) },
+                { affected_user_id: parseInt(userId) }
+            ]
+        };
+
+        if (startDate || endDate) {
+            const tz = await timezoneUtil.getAppTimezone();
+            const dateFilter = buildCreatedAtFilter(startDate, endDate, tz);
+            if (dateFilter) {
+                where.createdAt = dateFilter;
+            }
+        }
+
         const { count, rows } = await ActivityLog.findAndCountAll({
-            where: {
-                [db.Sequelize.Op.or]: [
-                    { admin_id: parseInt(userId) },
-                    { affected_user_id: parseInt(userId) }
-                ]
-            },
+            where,
             include: [
                 {
                     model: User,
@@ -276,22 +366,35 @@ exports.exportActivities = async (req, res) => {
 
         if (action) where.action = action;
         if (entity) where.entity = entity;
-        if (admin_id) where.admin_id = parseInt(admin_id);
-        if (affected_user_id) where.affected_user_id = parseInt(affected_user_id);
-
-        if (startDate || endDate) {
-            where.createdAt = {};
-            if (startDate) {
-                // Parse as local date and convert to start of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T00:00:00Z
-                const startISO = startDate + 'T00:00:00Z';
-                where.createdAt[db.Sequelize.Op.gte] = new Date(startISO);
+        if (admin_id && affected_user_id) {
+            where.admin_id = parseInt(admin_id);
+            where.affected_user_id = parseInt(affected_user_id);
+        } else if (admin_id) {
+            const targetId = parseInt(admin_id);
+            if (where[Op.or]) {
+                where[Op.and] = where[Op.and] || [];
+                where[Op.and].push({
+                    [Op.or]: [
+                        { admin_id: targetId },
+                        { affected_user_id: targetId }
+                    ]
+                });
+            } else {
+                where[Op.or] = [
+                    { admin_id: targetId },
+                    { affected_user_id: targetId }
+                ];
             }
-            if (endDate) {
-                // Parse as local date and convert to end of day
-                // Format: YYYY-MM-DD -> 2025-12-10 becomes 2025-12-10T23:59:59.999Z
-                const endISO = endDate + 'T23:59:59.999Z';
-                where.createdAt[db.Sequelize.Op.lte] = new Date(endISO);
+        } else if (affected_user_id) {
+            where.affected_user_id = parseInt(affected_user_id);
+        }
+
+        const tz = await timezoneUtil.getAppTimezone();
+        const dateFmt = await timezoneUtil.getAppDateFormat();
+        if (startDate || endDate) {
+            const dateFilter = buildCreatedAtFilter(startDate, endDate, tz);
+            if (dateFilter) {
+                where.createdAt = dateFilter;
             }
         }
 
@@ -303,21 +406,28 @@ exports.exportActivities = async (req, res) => {
                     attributes: ['staffid', 'firstname', 'lastname', 'email'],
                     as: 'admin',
                     foreignKey: 'admin_id'
+                },
+                {
+                    model: User,
+                    attributes: ['staffid', 'firstname', 'lastname', 'email'],
+                    as: 'affected_user',
+                    foreignKey: 'affected_user_id'
                 }
             ],
             order: [['createdAt', 'DESC']]
         });
 
         // Generate CSV
-        let csv = 'Timestamp,Action,Entity,Admin,Affected User,Description\n';
+        let csv = 'Timestamp,Action,Entity,Admin,Device,Affected User,Description\n';
 
         activities.forEach(activity => {
             const admin = activity.admin ? `${activity.admin.firstname} ${activity.admin.lastname}` : 'Unknown';
-            const d = new Date(activity.createdAt);
-            const timestamp = `${d.getDate().toString().padStart(2, '0')}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getFullYear()} ${d.getHours() % 12 || 12}:${d.getMinutes().toString().padStart(2, '0')} ${d.getHours() >= 12 ? 'PM' : 'AM'}`;
+            const affected = activity.affected_user ? `${activity.affected_user.firstname} ${activity.affected_user.lastname}` : '';
+            const timestamp = timezoneUtil.formatInTimezone(activity.createdAt, tz, { dateFormat: dateFmt });
             const description = (activity.description || '').replace(/"/g, '""');
+            const device = detectDeviceFromActivity(activity);
 
-            csv += `"${timestamp}","${activity.action}","${activity.entity}","${admin}","","${description}"\n`;
+            csv += `"${timestamp}","${activity.action}","${activity.entity}","${admin}","${device}","${affected}","${description}"\n`;
         });
 
         res.setHeader('Content-Type', 'text/csv');

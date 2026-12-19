@@ -3,12 +3,21 @@ const LeaveRequest = db.leave_requests;
 const LeaveType = db.leave_types;
 const OnDutyLog = db.on_duty_logs;
 const TimeOffRequest = db.time_off_requests; // Add this
+const AttendanceLog = db.attendance_logs;
 const Staff = db.user;
 const { Op } = require("sequelize");
 const { logActivity, getClientIp, getUserAgent } = require("../utils/activity.logger");
 const emailService = require("../utils/email.service");
 const hierarchyUtil = require("../utils/hierarchy.util");
 const Setting = db.settings;
+const {
+    isDateHoliday,
+    getActiveHolidaysMap,
+    getActiveHolidaysSetForYear,
+    calculateWorkingDays,
+    toDateString
+} = require("../utils/holiday.helper");
+const { checkLeaveConflict } = require("../utils/eventOverlap.util");
 
 // Helper to get application timezone
 const getAppTimezone = async () => {
@@ -48,43 +57,17 @@ const formatDateInTimezone = (dateObj, tz) => {
         const parts = formatter.formatToParts(new Date(dateObj));
         const p = {};
         parts.forEach(part => { p[part.type] = part.value; });
-        return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+        const safeHour = String(parseInt(p.hour, 10) % 24).padStart(2, '0');
+        return `${p.year}-${p.month}-${p.day} ${safeHour}:${p.minute}:${p.second}`;
     } catch (e) {
         return String(dateObj);
     }
 };
 
 
-// Helper to calculate days excluding Sundays
-const calculateLeaveDays = (startDate, endDate) => {
-    // Parse YYYY-MM-DD manually to avoid UTC timezone shift issues
-    const parseDate = (dateStr) => {
-        if (typeof dateStr !== 'string') return new Date(dateStr);
-        const parts = String(dateStr).split('T')[0].split('-');
-        if (parts.length === 3) {
-            return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
-        }
-        return new Date(dateStr);
-    };
-
-    const start = parseDate(startDate);
-    const end = parseDate(endDate);
-    let count = 0;
-    const current = new Date(start);
-
-    // Validate dates
-    if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
-        return 0;
-    }
-
-    while (current <= end) {
-        // Exclude Sunday (0)
-        if (current.getDay() !== 0) {
-            count++;
-        }
-        current.setDate(current.getDate() + 1);
-    }
-    return count;
+// Helper to calculate days excluding Sundays and active company holidays
+const calculateLeaveDays = (startDate, endDate, holidaysSetOrMap = new Set()) => {
+    return calculateWorkingDays(startDate, endDate, holidaysSetOrMap);
 };
 
 // Apply for a Leave
@@ -95,6 +78,9 @@ exports.applyLeave = async (req, res) => {
         if (!leave_type || !start_date || !end_date) {
             return res.status(400).send({ message: "Leave type, start date, and end date are required!" });
         }
+
+        const startDateStr = toDateString(start_date);
+        const endDateStr = toDateString(end_date);
 
         // Validate that start/end dates do not fall on a Sunday
         const parseDateParts = (d) => { const p = String(d).split('T')[0].split('-'); return new Date(parseInt(p[0]), parseInt(p[1]) - 1, parseInt(p[2])); };
@@ -107,6 +93,16 @@ exports.applyLeave = async (req, res) => {
             return res.status(400).send({ message: "End date cannot be a Sunday." });
         }
 
+        // Validate that start/end dates do not fall on an active company holiday
+        const startHoliday = await isDateHoliday(startDateStr);
+        if (startHoliday.isHoliday) {
+            return res.status(400).send({ message: `Start date cannot be a company holiday (${startHoliday.holidayName}).` });
+        }
+        const endHoliday = await isDateHoliday(endDateStr);
+        if (endHoliday.isHoliday) {
+            return res.status(400).send({ message: `End date cannot be a company holiday (${endHoliday.holidayName}).` });
+        }
+
         // Validate past date restriction for leave applications
         const pastDaysSetting = await Setting.findOne({ where: { key: 'leave_past_days_allowed' } });
         const pastDaysAllowed = pastDaysSetting ? parseInt(pastDaysSetting.value) || 0 : 0;
@@ -116,15 +112,18 @@ exports.applyLeave = async (req, res) => {
             timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit'
         }).formatToParts(new Date()).reduce((acc, p) => { acc[p.type] = p.value; return acc; }, {});
         const ty = parseInt(todayParts.year), tm = parseInt(todayParts.month), td = parseInt(todayParts.day);
-        // Walk back N working days (Sundays not counted)
+        // Walk back N working days (Sundays and company holidays not counted)
         const cursor = new Date(ty, tm - 1, td);
         let workingDaysBack = 0;
         while (workingDaysBack < pastDaysAllowed) {
             cursor.setDate(cursor.getDate() - 1);
-            if (cursor.getDay() !== 0) workingDaysBack++;
+            const cDateStr = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+            const hol = await isDateHoliday(cDateStr);
+            if (cursor.getDay() !== 0 && !hol.isHoliday) {
+                workingDaysBack++;
+            }
         }
         const minDateStr = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
-        const startDateStr = String(start_date).split('T')[0];
         if (startDateStr < minDateStr) {
             return res.status(400).send({ message: `Leave cannot be applied for dates more than ${pastDaysAllowed} working day(s) in the past.` });
         }
@@ -145,13 +144,21 @@ exports.applyLeave = async (req, res) => {
                 return res.status(400).send({ message: `Leave type '${leave_type}' is not assigned to you. Please contact admin.` });
             }
             const allowedDays = userLeaveType.days_allowed || 0;
-            let requestedDays = calculateLeaveDays(start_date, end_date);
+            const holidaysMap = await getActiveHolidaysMap(start_date, end_date);
+            let requestedDays = calculateLeaveDays(start_date, end_date, holidaysMap);
             if (is_half_day && requestedDays > 0) {
                 requestedDays -= 0.5;
             }
 
+            if (requestedDays <= 0) {
+                return res.status(400).send({
+                    message: "Selected dates consist only of holidays and/or Sundays. No leave days to deduct."
+                });
+            }
+
             // 2. Get already used/pending days for this year
             const year = new Date(start_date).getFullYear();
+            const yearHolidays = await getActiveHolidaysSetForYear(year);
             const usedLeaves = await LeaveRequest.findAll({
                 where: {
                     staff_id: req.userId,
@@ -166,7 +173,7 @@ exports.applyLeave = async (req, res) => {
 
             let usedDaysCount = 0;
             usedLeaves.forEach(leave => {
-                let days = calculateLeaveDays(leave.start_date, leave.end_date);
+                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
                 if (leave.is_half_day && days > 0) {
                     days -= 0.5;
                 }
@@ -198,6 +205,19 @@ exports.applyLeave = async (req, res) => {
         }
         // -----------------------------
 
+
+        // Check if attendance check-in, time-off, or on-duty has already been recorded on any of the selected dates
+        const startDateOnly = String(start_date).split('T')[0].split(' ')[0];
+        const endDateOnly = String(end_date).split('T')[0].split(' ')[0];
+        const minDate = startDateOnly <= endDateOnly ? startDateOnly : endDateOnly;
+        const maxDate = startDateOnly <= endDateOnly ? endDateOnly : startDateOnly;
+
+        const conflictCheck = await checkLeaveConflict(req.userId, minDate, maxDate);
+        if (conflictCheck.conflict) {
+            return res.status(400).send({
+                message: conflictCheck.message
+            });
+        }
 
         // Check for overlapping leaves (Pending, Approved, or Active)
         const overlappingLeave = await LeaveRequest.findOne({
@@ -328,7 +348,7 @@ exports.getMyLeaves = async (req, res) => {
         // Fetch On-Duty Logs
         const onDutyLogs = await OnDutyLog.findAll({
             where: { staff_id: req.userId },
-            attributes: ['id', 'client_name', 'location', 'end_location', 'purpose', 'start_time', 'end_time', 'status', 'rejection_reason', 'manager_id'],
+            attributes: ['id', 'client_name', 'location', 'end_location', 'purpose', 'start_time', 'end_time', 'completed_end_time', 'status', 'rejection_reason', 'manager_id'],
             raw: true
         });
 
@@ -369,6 +389,9 @@ exports.getMyLeaves = async (req, res) => {
                 status: !l.end_time ? 'Active' : (l.status || 'Pending'),
                 start: l.start_time,
                 end: l.end_time,
+                start_time: l.start_time,
+                end_time: l.end_time,
+                completed_end_time: l.completed_end_time || l.end_time,
                 location: l.location,
                 end_location: l.end_location,
                 client_name: l.client_name,
@@ -509,7 +532,7 @@ exports.getPendingLeaves = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['createdAt', 'ASC']]
         });
@@ -529,7 +552,7 @@ exports.getPendingLeaves = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['start_time', 'ASC']]
         });
@@ -567,6 +590,7 @@ exports.getPendingLeaves = async (req, res) => {
             purpose: l.purpose,
             start_time: formatDateInTimezone(l.start_time, tz1),
             end_time: formatDateInTimezone(l.end_time, tz1),
+            completed_end_time: formatDateInTimezone(l.completed_end_time || l.end_time, tz1),
             start_lat: l.start_lat,
             start_long: l.start_long,
             end_lat: l.end_lat,
@@ -587,7 +611,7 @@ exports.getPendingLeaves = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['createdAt', 'ASC']]
         });
@@ -637,13 +661,17 @@ exports.getManageableRequests = async (req, res) => {
         const currentUser = await Staff.findByPk(req.userId);
         const Role = db.roles;
         const userRole = currentUser?.role ? await Role.findByPk(currentUser.role) : null;
-        const canApproveAllLeave = userRole && userRole.can_approve_leave === 'all';
-        const canApproveAllOnDuty = userRole && userRole.can_approve_onduty === 'all';
-        const canApproveAllTimeOff = userRole && userRole.can_approve_timeoff === 'all';
+        const roleActive = userRole && userRole.active !== false;
+        const hasLeaveApproval = roleActive && (userRole.can_approve_leave === 'subordinates' || userRole.can_approve_leave === 'all');
+        const hasOnDutyApproval = roleActive && (userRole.can_approve_onduty === 'subordinates' || userRole.can_approve_onduty === 'all');
+        const hasTimeOffApproval = roleActive && (userRole.can_approve_timeoff === 'subordinates' || userRole.can_approve_timeoff === 'all');
+        const canApproveAllLeave = roleActive && userRole.can_approve_leave === 'all';
+        const canApproveAllOnDuty = roleActive && userRole.can_approve_onduty === 'all';
+        const canApproveAllTimeOff = roleActive && userRole.can_approve_timeoff === 'all';
 
         // Get subordinates (direct reportees) for filtering
-        const subordinates = await Staff.findAll({
-            attributes: ['staffid', 'firstname', 'lastname', 'email'],
+        let subordinates = await Staff.findAll({
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'role'],
             where: { approving_manager_id: req.userId, active: 1 },
             raw: true
         });
@@ -653,7 +681,7 @@ exports.getManageableRequests = async (req, res) => {
         let allStaff = [];
         if (canApproveAllLeave || canApproveAllOnDuty || canApproveAllTimeOff) {
             allStaff = await Staff.findAll({
-                attributes: ['staffid', 'firstname', 'lastname', 'email'],
+                attributes: ['staffid', 'firstname', 'lastname', 'email', 'role'],
                 where: { active: 1 },
                 raw: true
             });
@@ -673,7 +701,7 @@ exports.getManageableRequests = async (req, res) => {
         let leaveWhere = { status: status };
 
         // Determine which staff to use for leave requests based on permission
-        const leaveStaffList = canApproveAllLeave ? allStaff : subordinates;
+        const leaveStaffList = !hasLeaveApproval ? [] : (canApproveAllLeave ? allStaff : subordinates);
         const leaveStaffIds = leaveStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -686,9 +714,8 @@ exports.getManageableRequests = async (req, res) => {
         } else {
             // No name filter - apply permission-based filtering
             if (!canApproveAllLeave) {
-                leaveWhere.staff_id = { [Op.in]: leaveStaffIds };
+                leaveWhere.staff_id = { [Op.in]: leaveStaffIds.length > 0 ? leaveStaffIds : [-1] };
             }
-            // If canApproveAllLeave is true, no staff_id filter needed (show all)
         }
 
         // Apply leave type filter
@@ -702,7 +729,7 @@ exports.getManageableRequests = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['createdAt', 'DESC']],
             limit: limit,
@@ -721,7 +748,7 @@ exports.getManageableRequests = async (req, res) => {
         }
 
         // Determine which staff to use for on-duty requests based on permission
-        const onDutyStaffList = canApproveAllOnDuty ? allStaff : subordinates;
+        const onDutyStaffList = !hasOnDutyApproval ? [] : (canApproveAllOnDuty ? allStaff : subordinates);
         const onDutyStaffIds = onDutyStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -734,9 +761,8 @@ exports.getManageableRequests = async (req, res) => {
         } else {
             // No name filter - apply permission-based filtering
             if (!canApproveAllOnDuty) {
-                onDutyWhere.staff_id = { [Op.in]: onDutyStaffIds };
+                onDutyWhere.staff_id = { [Op.in]: onDutyStaffIds.length > 0 ? onDutyStaffIds : [-1] };
             }
-            // If canApproveAllOnDuty is true, no staff_id filter needed (show all)
         }
 
         // Apply leave type filter - if a specific leave type is selected, on-duty logs won't match
@@ -749,7 +775,7 @@ exports.getManageableRequests = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['start_time', 'DESC']],
             limit: limit,
@@ -817,7 +843,7 @@ exports.getManageableRequests = async (req, res) => {
         const timeOffWhere = { status: status };
 
         // Determine which staff to use for time-off requests based on permission
-        const timeOffStaffList = canApproveAllTimeOff ? allStaff : subordinates;
+        const timeOffStaffList = !hasTimeOffApproval ? [] : (canApproveAllTimeOff ? allStaff : subordinates);
         const timeOffStaffIds = timeOffStaffList.map(s => s.staffid);
 
         // Apply staff name filter if provided
@@ -830,9 +856,8 @@ exports.getManageableRequests = async (req, res) => {
         } else {
             // No name filter - apply permission-based filtering
             if (!canApproveAllTimeOff) {
-                timeOffWhere.staff_id = { [Op.in]: timeOffStaffIds };
+                timeOffWhere.staff_id = { [Op.in]: timeOffStaffIds.length > 0 ? timeOffStaffIds : [-1] };
             }
-            // If canApproveAllTimeOff is true, no staff_id filter needed (show all)
         }
 
         // Apply leave type filter - Time-Off is not a leave type, so skip if specific leave type selected
@@ -846,7 +871,7 @@ exports.getManageableRequests = async (req, res) => {
             include: [{
                 model: Staff,
                 as: 'user',
-                attributes: ['firstname', 'lastname', 'email']
+                attributes: ['firstname', 'lastname', 'email', 'role']
             }],
             order: [['createdAt', 'DESC']],
             limit: limit,
@@ -894,6 +919,13 @@ exports.getManageableRequests = async (req, res) => {
         res.status(200).send({
             items: paginatedItems,
             manageableStaff: manageableStaff, // For frontend filtering
+            permissions: {
+                role: currentUser?.role || null,
+                hierarchy_level: roleActive ? userRole.hierarchy_level : null,
+                can_approve_leave: roleActive ? (userRole.can_approve_leave || 'none') : 'none',
+                can_approve_onduty: roleActive ? (userRole.can_approve_onduty || 'none') : 'none',
+                can_approve_timeoff: roleActive ? (userRole.can_approve_timeoff || 'none') : 'none'
+            },
             pagination: {
                 currentPage: page,
                 pageSize: limit,
@@ -951,14 +983,14 @@ exports.updateLeaveStatus = async (req, res) => {
         if (requestingUser && requestingUser.role) {
             const requestingUserRole = await Role.findByPk(requestingUser.role);
             if (requestingUserRole && userRole.hierarchy_level > requestingUserRole.hierarchy_level) {
-                return res.status(403).send({ message: "You cannot approve or reject requests from a higher role member." });
+                return res.status(400).send({ message: "You cannot approve or reject requests from a higher role member." });
             }
         }
 
         // If permission is 'subordinates', validate the request is from a subordinate
         if (userRole.can_approve_leave === 'subordinates') {
             if (!requestingUser || requestingUser.approving_manager_id !== req.userId) {
-                return res.status(403).send({ message: "You can only approve leave requests from your direct subordinates." });
+                return res.status(400).send({ message: "You can only approve leave requests from your direct subordinates." });
             }
         }
 
@@ -1101,19 +1133,43 @@ exports.updateLeaveDetails = async (req, res) => {
             return res.status(403).send({ message: "Unauthorized to edit this request." });
         }
 
-        // Validate that updated dates do not fall on a Sunday
+        // Validate that updated dates do not fall on a Sunday or company holiday
         if (start_date || end_date) {
             const parseDateParts = (d) => { const p = String(d).split('T')[0].split('-'); return new Date(parseInt(p[0]), parseInt(p[1]) - 1, parseInt(p[2])); };
-            if (start_date && parseDateParts(start_date).getDay() === 0) {
-                return res.status(400).send({ message: "Start date cannot be a Sunday." });
+            if (start_date) {
+                if (parseDateParts(start_date).getDay() === 0) {
+                    return res.status(400).send({ message: "Start date cannot be a Sunday." });
+                }
+                const startDateStr = toDateString(start_date);
+                const holiday = await isDateHoliday(startDateStr);
+                if (holiday.isHoliday) {
+                    return res.status(400).send({ message: `Start date cannot fall on a company holiday (${holiday.holidayName}).` });
+                }
             }
-            if (end_date && parseDateParts(end_date).getDay() === 0) {
-                return res.status(400).send({ message: "End date cannot be a Sunday." });
+            if (end_date) {
+                if (parseDateParts(end_date).getDay() === 0) {
+                    return res.status(400).send({ message: "End date cannot be a Sunday." });
+                }
+                const endDateStr = toDateString(end_date);
+                const holiday = await isDateHoliday(endDateStr);
+                if (holiday.isHoliday) {
+                    return res.status(400).send({ message: `End date cannot fall on a company holiday (${holiday.holidayName}).` });
+                }
             }
         }
         if (start_date || end_date) {
-            const checkStartDate = start_date || leave.start_date;
-            const checkEndDate = end_date || leave.end_date;
+            const checkStartDate = String(start_date || leave.start_date).split('T')[0].split(' ')[0];
+            const checkEndDate = String(end_date || leave.end_date).split('T')[0].split(' ')[0];
+            const minEditDate = checkStartDate <= checkEndDate ? checkStartDate : checkEndDate;
+            const maxEditDate = checkStartDate <= checkEndDate ? checkEndDate : checkStartDate;
+
+            // Check if attendance, time-off, or on-duty has already been recorded on any of the target dates
+            const conflictCheck = await checkLeaveConflict(req.userId, minEditDate, maxEditDate, id);
+            if (conflictCheck.conflict) {
+                return res.status(400).send({
+                    message: conflictCheck.message
+                });
+            }
 
             const overlappingLeave = await LeaveRequest.findOne({
                 where: {
@@ -1151,6 +1207,20 @@ exports.updateLeaveDetails = async (req, res) => {
                     }
                 });
             }
+
+            const finalStartStr = toDateString(checkStartDate);
+            const finalEndStr = toDateString(checkEndDate);
+            const holidaysMap = await getActiveHolidaysMap(finalStartStr, finalEndStr);
+            let requestedDays = calculateLeaveDays(finalStartStr, finalEndStr, holidaysMap);
+            const effectiveHalfDay = is_half_day !== undefined ? is_half_day : leave.is_half_day;
+            if (effectiveHalfDay && requestedDays > 0) {
+                requestedDays -= 0.5;
+            }
+            if (requestedDays <= 0) {
+                return res.status(400).send({
+                    message: "Selected dates consist only of holidays and/or Sundays. No leave days to deduct."
+                });
+            }
         }
 
         if (leave_type) leave.leave_type = leave_type;
@@ -1160,6 +1230,18 @@ exports.updateLeaveDetails = async (req, res) => {
         if (is_half_day !== undefined) leave.is_half_day = is_half_day;
 
         await leave.save();
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'LeaveRequest',
+            entity_id: leave.id,
+            affected_user_id: leave.staff_id,
+            description: `Updated leave request ID: ${leave.id} (${leave.leave_type})`,
+            new_values: { leave_type, start_date, end_date, reason, is_half_day },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
 
         res.status(200).send({ message: "Leave request updated successfully!", leave });
     } catch (err) {
@@ -1411,7 +1493,16 @@ exports.deleteLeave = async (req, res) => {
             }
 
             await leaveRequest.destroy();
-            logActivity(req, `Deleted leave request ID: ${requestId}`);
+            await logActivity({
+                admin_id: userId,
+                action: 'DELETE',
+                entity: 'LeaveRequest',
+                entity_id: requestId,
+                affected_user_id: userId,
+                description: `Deleted leave request ID: ${requestId} (${leaveRequest.leave_type || 'Leave'})`,
+                ip_address: getClientIp(req),
+                user_agent: getUserAgent(req)
+            });
             return res.status(200).send({ message: "Leave request deleted successfully." });
         }
 
@@ -1427,7 +1518,16 @@ exports.deleteLeave = async (req, res) => {
             }
 
             await onDutyLog.destroy();
-            logActivity(req, `Deleted on-duty request ID: ${requestId}`);
+            await logActivity({
+                admin_id: userId,
+                action: 'DELETE',
+                entity: 'OnDutyLog',
+                entity_id: requestId,
+                affected_user_id: userId,
+                description: `Deleted on-duty request ID: ${requestId}`,
+                ip_address: getClientIp(req),
+                user_agent: getUserAgent(req)
+            });
             return res.status(200).send({ message: "On-duty request deleted successfully." });
         }
 
@@ -1435,7 +1535,6 @@ exports.deleteLeave = async (req, res) => {
 
     } catch (error) {
         console.error(`Error deleting request:`, error);
-        logActivity(req, `Error deleting request ID: ${id}`, error);
         res.status(500).send({ message: "Error deleting request.", error: error.message });
     }
 };
@@ -1456,6 +1555,27 @@ exports.getUserLeaveBalance = async (req, res) => {
             });
         }
 
+        // Enforce scope check: allow self or any 'all' scope permission; otherwise require subordinate relationship
+        const requestorId = req.userId;
+        if (parseInt(requestorId) !== parseInt(userId)) {
+            const requestor = await TblStaff.findByPk(requestorId);
+            const Role = db.roles;
+            const requestorRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
+            const canViewAll = requestorRole && (
+                requestorRole.can_view_users === 'all' ||
+                requestorRole.can_manage_users === 'all' ||
+                requestorRole.can_approve_leave === 'all' ||
+                requestorRole.can_approve_onduty === 'all' ||
+                requestorRole.can_approve_timeoff === 'all' ||
+                requestorRole.hierarchy_level === 0
+            );
+            if (!canViewAll && parseInt(user.approving_manager_id) !== parseInt(requestorId)) {
+                return res.status(403).send({
+                    message: "Access denied. You can only view leave balance for your subordinates."
+                });
+            }
+        }
+
         console.log(`[BALANCE] User gender: ${user.gender}`);
 
         const currentYear = new Date().getFullYear();
@@ -1471,6 +1591,7 @@ exports.getUserLeaveBalance = async (req, res) => {
             include: [{ model: LeaveType, as: 'leave_type', where: { status: true } }]
         });
 
+        const yearHolidays = await getActiveHolidaysSetForYear(currentYear);
         const balances = [];
         for (const ult of assignedLeaveTypes) {
             const leaveType = ult.leave_type;
@@ -1496,9 +1617,10 @@ exports.getUserLeaveBalance = async (req, res) => {
 
             let daysUsed = 0;
             usedLeaves.forEach(leave => {
-                const start = new Date(leave.start_date);
-                const end = new Date(leave.end_date);
-                const days = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
+                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
+                if (leave.is_half_day && days > 0) {
+                    days -= 0.5;
+                }
                 daysUsed += days;
             });
 
@@ -1712,6 +1834,7 @@ exports.getMyLeaveBalance = async (req, res) => {
             include: [{ model: LeaveType, as: 'leave_type', where: { status: true } }]
         });
 
+        const yearHolidays = await getActiveHolidaysSetForYear(currentYear);
         const balanceMap = {};
         for (const ult of assignedLeaveTypes) {
             const leaveType = ult.leave_type;
@@ -1734,9 +1857,10 @@ exports.getMyLeaveBalance = async (req, res) => {
             // Calculate total days used
             let daysUsed = 0;
             usedLeaves.forEach(leave => {
-                const start = new Date(leave.start_date);
-                const end = new Date(leave.end_date);
-                const days = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
+                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
+                if (leave.is_half_day && days > 0) {
+                    days -= 0.5;
+                }
                 daysUsed += days;
             });
             const balance = Math.max(0, ult.days_allowed - daysUsed);

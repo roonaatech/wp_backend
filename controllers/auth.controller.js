@@ -4,8 +4,11 @@ const TblStaff = db.user;
 const axios = require('axios'); // For PHP API
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
-const { logActivity, getClientIp, getUserAgent } = require("../utils/activity.logger");
+const { logActivity, getClientIp, getUserAgent, getClientDevice } = require("../utils/activity.logger");
 const apkController = require("./apk.controller");
+const emailService = require("../utils/email.service");
+const deviceSecurity = require("../services/device_security.service");
+const { normalizeWorkMode } = require("../utils/workmode.util");
 
 const PHP_AUTH_BASE_URL = process.env.PHP_AUTH_BASE_URL || 'http://dev-abis.roonaa.in:8553';
 const USE_EXTERNAL_AUTH = process.env.USE_EXTERNAL_AUTH === 'true'; // Feature Flag for External Auth
@@ -30,23 +33,42 @@ const getSessionTimeoutInSeconds = async () => {
     return JWT_EXPIRES_IN;
 };
 
-exports.signup = (req, res) => {
-    // Save User to Database
-    TblStaff.create({
-        firstname: req.body.firstname,
-        lastname: req.body.lastname,
-        email: req.body.email,
-        password: bcrypt.hashSync(req.body.password, 8),
-        datecreated: new Date(),
-        role: req.body.role ? req.body.role : 1, // Default role 1 (employee)
-        active: 1
-    })
-        .then(user => {
-            res.send({ message: "User was registered successfully!" });
-        })
-        .catch(err => {
-            res.status(500).send({ message: err.message });
+exports.signup = async (req, res) => {
+    try {
+        // Save User to Database
+        const user = await TblStaff.create({
+            firstname: req.body.firstname,
+            lastname: req.body.lastname,
+            email: req.body.email,
+            password: bcrypt.hashSync(req.body.password, 8),
+            datecreated: new Date(),
+            role: req.body.role ? req.body.role : 1, // Default role 1 (employee)
+            active: 1
         });
+
+        // Log user creation activity
+        await logActivity({
+            admin_id: user.staffid,
+            action: 'CREATE',
+            entity: 'User',
+            entity_id: user.staffid,
+            affected_user_id: user.staffid,
+            description: `New user self-registered: ${user.firstname} ${user.lastname} (${user.email})`,
+            new_values: {
+                staffid: user.staffid,
+                firstname: user.firstname,
+                lastname: user.lastname,
+                email: user.email,
+                role: user.role
+            },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
+        res.send({ message: "User was registered successfully!" });
+    } catch (err) {
+        res.status(500).send({ message: err.message });
+    }
 };
 
 exports.signin = async (req, res) => {
@@ -160,12 +182,17 @@ exports.signin = async (req, res) => {
             }
         }
 
-        // 2. If user not found yet (Local Auth, or First-time Sync where userid is null), find by Email
+        // 2. If user not found yet (Local Auth, or First-time Sync where userid is null), find by Official/Primary Email
         let isServiceAccount = false;
         if (!user) {
+            const rawEmail = (req.body.email || '').trim();
+            const Op = db.Sequelize.Op;
             user = await TblStaff.findOne({
                 where: {
-                    email: req.body.email
+                    [Op.or]: [
+                        { email: rawEmail },
+                        db.Sequelize.where(db.Sequelize.fn('LOWER', db.Sequelize.col('email')), rawEmail.toLowerCase())
+                    ]
                 }
             });
 
@@ -173,12 +200,42 @@ exports.signin = async (req, res) => {
                 // Try to find in Service Accounts
                 user = await db.service_accounts.findOne({
                     where: {
-                        email: req.body.email
+                        [Op.or]: [
+                            { email: rawEmail },
+                            db.Sequelize.where(db.Sequelize.fn('LOWER', db.Sequelize.col('email')), rawEmail.toLowerCase())
+                        ]
                     }
                 });
                 if (user) {
                     isServiceAccount = true;
                 }
+            }
+
+            // If not found by primary email, check if the employee is attempting to log in with their personal/secondary email
+            // when an official email has already been assigned by HR.
+            if (!user) {
+                const userWithSecondary = await TblStaff.findOne({
+                    where: {
+                        [Op.or]: [
+                            { secondary_email: rawEmail },
+                            db.Sequelize.where(db.Sequelize.fn('LOWER', db.Sequelize.col('secondary_email')), rawEmail.toLowerCase())
+                        ]
+                    }
+                });
+
+                if (userWithSecondary && userWithSecondary.email && userWithSecondary.email.toLowerCase() !== rawEmail.toLowerCase()) {
+                    return res.status(401).send({
+                        message: "Official email has been assigned to your account. Please log in using your official email address."
+                    });
+                }
+            }
+        } else {
+            // If user was resolved (e.g. via External Auth), ensure they didn't log in with their personal/secondary email
+            const rawEmail = (req.body.email || '').trim();
+            if (!isServiceAccount && user.secondary_email && user.secondary_email.toLowerCase() === rawEmail.toLowerCase() && user.email.toLowerCase() !== rawEmail.toLowerCase()) {
+                return res.status(401).send({
+                    message: "Official email has been assigned to your account. Please log in using your official email address."
+                });
             }
         }
 
@@ -217,7 +274,7 @@ exports.signin = async (req, res) => {
         }
 
         if (!user) {
-            return res.status(404).send({ message: "User Not found." });
+            return res.status(401).send({ message: "Invalid email address or password." });
         }
 
         // Ensure robust check for inactive status (handle 0, "0", false)
@@ -228,17 +285,24 @@ exports.signin = async (req, res) => {
         // Check for Web App Access Permission
         // Only if it is NOT a mobile app login
         const userRoleId = isServiceAccount ? user.role_id : user.role;
-        if (userRoleId && req.body.is_mobile_app !== true) {
-            const Role = db.roles;
-            const userRole = await Role.findByPk(userRoleId);
-            if (userRole && userRole.can_access_webapp != true) {
+        const Role = db.roles;
+        let userRole = null;
+        if (userRoleId) {
+            userRole = await Role.findByPk(userRoleId);
+            if (userRole && req.body.is_mobile_app !== true && userRole.can_access_webapp != true) {
                 // Bypass web app check ONLY if they need first-time setup (password reset or declaration)
-                const mustChangePassword = isServiceAccount ? false : !user.last_login;
+                const isTempPwd = user.is_temporary_password === true || user.is_temporary_password === 1 || user.is_temporary_password === '1';
+                let mustChangePassword = false;
                 let mustCompleteDeclaration = false;
                 if (!isServiceAccount) {
                     const EmployeeProfile = db.employee_profiles;
                     const profile = await EmployeeProfile.findOne({ where: { staff_id: user.staffid } });
-                    mustCompleteDeclaration = !profile || !profile.consent_given || !profile.signature_path;
+                    if (profile) {
+                        mustCompleteDeclaration = profile.onboarding_status === 'Pending_Candidate' || (!profile.consent_given && profile.onboarding_status !== 'Completed' && profile.onboarding_status !== 'Pending_HR_Approval');
+                    } else {
+                        mustCompleteDeclaration = !user.role || isTempPwd;
+                    }
+                    mustChangePassword = isTempPwd || (!user.last_login && (!profile || profile.onboarding_status === 'Pending_Candidate'));
                 }
 
                 if (!mustChangePassword && !mustCompleteDeclaration) {
@@ -263,44 +327,148 @@ exports.signin = async (req, res) => {
         }
 
         // Compute first-time login flags BEFORE updating last_login
-        const mustChangePassword = isServiceAccount ? false : !user.last_login;
-
-        // Check if declaration is signed
+        const isTemporaryPassword = user.is_temporary_password === true || user.is_temporary_password === 1 || user.is_temporary_password === '1';
+        let mustChangePassword = false;
         let mustCompleteDeclaration = false;
+
         if (!isServiceAccount) {
             const EmployeeProfile = db.employee_profiles;
             const profile = await EmployeeProfile.findOne({ where: { staff_id: user.staffid } });
-            mustCompleteDeclaration = !profile || !profile.consent_given || !profile.signature_path;
+
+            // Check declaration requirement:
+            // An employee must complete declaration ONLY if they haven't submitted it yet:
+            // - If onboarding_status is 'Pending_Candidate', candidate declaration is pending.
+            // - If onboarding_status is 'Completed' or 'Pending_HR_Approval', or consent_given is true, declaration is ALREADY done.
+            // - If no profile exists and user has no role / is temporary, declaration is required.
+            if (profile) {
+                if (profile.onboarding_status === 'Pending_Candidate') {
+                    mustCompleteDeclaration = true;
+                } else if (profile.onboarding_status === 'Completed' || profile.onboarding_status === 'Pending_HR_Approval' || profile.consent_given) {
+                    mustCompleteDeclaration = false;
+                } else {
+                    mustCompleteDeclaration = true;
+                }
+            } else {
+                mustCompleteDeclaration = !user.role || isTemporaryPassword;
+            }
+
+            // Check password change requirement:
+            // Mandatory if temporary password flag is set, or if candidate is still Pending_Candidate without prior login
+            mustChangePassword = isTemporaryPassword || (!user.last_login && (!profile || profile.onboarding_status === 'Pending_Candidate'));
         }
 
         // Block mobile app login if password setup or declaration is not completed
+        // (Users logging in with a temporary password are allowed in so they can update their password in-app)
+        // (Users/service accounts whose role has can_access_attendance_portal are allowed in directly for face attendance portal)
+        const isAttendancePortalUser = userRole && (userRole.can_access_attendance_portal == true || userRole.can_access_attendance_portal === true);
         if (req.body.is_mobile_app === true) {
-            if (isServiceAccount) {
+            if (isServiceAccount && !isAttendancePortalUser) {
                 return res.status(403).send({ message: "Service accounts are not allowed to log in via the mobile app." });
             }
-            if (mustChangePassword) {
-                return res.status(403).send({
-                    code: "PASSWORD_SETUP_REQUIRED",
-                    message: "Password setup is incomplete. Please log in using a web browser to set up your password before logging into the mobile app."
-                });
+            if (!isAttendancePortalUser) {
+                if (mustChangePassword && !isTemporaryPassword) {
+                    return res.status(403).send({
+                        code: "PASSWORD_SETUP_REQUIRED",
+                        message: "Password setup is incomplete. Please log in using a web browser to set up your password before logging into the mobile app."
+                    });
+                }
+                if (mustCompleteDeclaration && !isTemporaryPassword) {
+                    return res.status(403).send({
+                        code: "DECLARATION_REQUIRED",
+                        message: "Security declaration has not been completed. Please log in using a web browser to sign the declaration before logging into the mobile app."
+                    });
+                }
             }
-            if (mustCompleteDeclaration) {
+        }
+
+        // --- SINGLE-DEVICE SECURITY & PROXY LOGIN ENFORCEMENT ---
+        // For mobile devices (mobile app & mobile web browser): Only 1 employee can be bound/logged in per physical mobile device.
+        // Shared office laptops and desktop PCs are 100% exempt.
+        const isMobileHeader = req.headers['x-is-mobile'];
+        const isMobileAppHeader = req.headers['x-is-mobile-app'];
+        const userAgent = getUserAgent(req);
+        const deviceId = req.headers['x-device-id'] || req.body.deviceId || req.body.device_id;
+        const deviceName = req.headers['x-device-name'] || req.body.deviceName || req.body.device_name;
+        const deviceModel = req.headers['x-device-model'] || req.body.deviceModel || req.body.device_model;
+
+        const isMobileDevice = deviceSecurity.isMobileClient({
+            userAgent,
+            isMobile: isMobileHeader || req.body.is_mobile || (req.body.client_type === 'mobile_browser'),
+            isMobileApp: isMobileAppHeader || req.body.is_mobile_app || (req.body.client_type === 'mobile_app'),
+            deviceId
+        });
+
+        if (isMobileDevice && !isServiceAccount && !isAttendancePortalUser) {
+            const clientIp = getClientIp(req);
+            const isMobileApp = (
+                isMobileAppHeader === 'true' ||
+                isMobileAppHeader === true ||
+                req.body.is_mobile_app === true ||
+                req.body.client_type === 'mobile_app' ||
+                (deviceId && typeof deviceId === 'string' && deviceId.startsWith('wp-dev-app-'))
+            );
+
+            let effectiveDeviceId = (deviceId && typeof deviceId === 'string' && deviceId.trim()) ? deviceId.trim() : null;
+            if (!effectiveDeviceId) {
+                const model = deviceSecurity.extractDeviceModel({ userAgent, deviceName, deviceModel }) || 'phone';
+                effectiveDeviceId = isMobileApp
+                    ? `wp-dev-app-${model}-${user.staffid}`
+                    : `wp-dev-browser-${model}-${user.staffid}`;
+            }
+
+            const deviceCheck = await deviceSecurity.verifyAndBindDevice({
+                staffId: user.staffid,
+                deviceId: effectiveDeviceId,
+                deviceName,
+                deviceModel,
+                userAgent,
+                ipAddress: clientIp,
+                isMobile: true,
+                isMobileApp: isMobileApp,
+                action: 'MOBILE_LOGIN'
+            });
+
+            if (!deviceCheck.allowed) {
                 return res.status(403).send({
-                    code: "DECLARATION_REQUIRED",
-                    message: "Security declaration has not been completed. Please log in using a web browser to sign the declaration before logging into the mobile app."
+                    success: false,
+                    deviceViolation: true,
+                    message: deviceCheck.error || "Security Alert: This mobile device is registered to another employee. Multiple employee logins from the same mobile phone are restricted."
                 });
             }
         }
 
-        // Update last_login timestamp
-        await user.update({ last_login: new Date() });
+        // Update last_login timestamp (keep null for temporary password until new password is set)
+        if (!isTemporaryPassword) {
+            await user.update({ last_login: new Date() });
+        }
 
-        const expiresIn = await getSessionTimeoutInSeconds();
-        var token = jwt.sign(
-            { id: isServiceAccount ? user.id : user.staffid, isServiceAccount },
-            config.JWT_SECRET,
-            { expiresIn }
-        );
+        // Service accounts never time out (100-year token lifetime); standard users use configured session timeout
+        const tokenPayload = { id: isServiceAccount ? user.id : user.staffid, isServiceAccount };
+        const tokenOptions = isServiceAccount ? { expiresIn: '36500d' } : { expiresIn: await getSessionTimeoutInSeconds() };
+        var token = jwt.sign(tokenPayload, config.JWT_SECRET, tokenOptions);
+
+        // Detect login device type ("Web", "Mob App", or "Mob Browser")
+        const loginDevice = getClientDevice(req);
+
+        // If user was newly created from auth sync, log User CREATE activity
+        if (isNewUser) {
+            await logActivity({
+                admin_id: user.staffid,
+                action: 'CREATE',
+                entity: 'User',
+                entity_id: user.staffid,
+                affected_user_id: user.staffid,
+                description: `New user account initialized via authentication sync: ${user.firstname} ${user.lastname} (${user.email})`,
+                new_values: {
+                    staffid: user.staffid,
+                    firstname: user.firstname,
+                    lastname: user.lastname,
+                    email: user.email
+                },
+                ip_address: getClientIp(req),
+                user_agent: getUserAgent(req)
+            });
+        }
 
         // Log activity
         await logActivity({
@@ -309,9 +477,10 @@ exports.signin = async (req, res) => {
             entity: isServiceAccount ? 'ServiceAccount' : 'User',
             entity_id: isServiceAccount ? user.id : user.staffid,
             affected_user_id: isServiceAccount ? null : user.staffid,
+            new_values: { login_device: loginDevice },
             description: isServiceAccount
-                ? `Service account ${user.name} (${user.email}) logged in`
-                : `${user.firstname} ${user.lastname} logged in${phpAuthSuccess ? ' (via PHP Auth)' : ''}`,
+                ? `Service account ${user.name} (${user.email}) logged in (${loginDevice})`
+                : `${user.firstname} ${user.lastname} logged in (${loginDevice})${phpAuthSuccess ? ' (via PHP Auth)' : ''}`,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -324,14 +493,26 @@ exports.signin = async (req, res) => {
             lastname: isServiceAccount ? '' : user.lastname,
             email: user.email,
             role: userRoleId,
+            hierarchy_level: userRole ? userRole.hierarchy_level : null,
+            can_approve_leave: userRole ? (userRole.can_approve_leave || 'none') : 'none',
+            can_approve_onduty: userRole ? (userRole.can_approve_onduty || 'none') : 'none',
+            can_approve_timeoff: userRole ? (userRole.can_approve_timeoff || 'none') : 'none',
+            can_manage_schedule: userRole ? (userRole.can_manage_schedule || 'none') : 'none',
+            can_access_attendance_portal: userRole ? (userRole.can_access_attendance_portal == true) : false,
             gender: isServiceAccount ? null : user.gender,
+            work_mode: isServiceAccount ? 'Office' : normalizeWorkMode(user.work_mode),
+            hybrid_office_days: isServiceAccount ? null : (user.hybrid_office_days || []),
+            employment_type: isServiceAccount ? 'Full-time' : (user.employment_type || 'Full-time'),
             isFirstLogin: isNewUser,
             mustChangePassword,
+            isTemporaryPassword,
             mustCompleteDeclaration,
             isServiceAccount,
+            context_path: isServiceAccount ? (user.context_path || null) : null,
             accessToken: token
         });
     } catch (err) {
+        console.error("Sign in error:", err);
         res.status(500).send({ message: err.message });
     }
 };
@@ -339,6 +520,31 @@ exports.signin = async (req, res) => {
 exports.logout = async (req, res) => {
     try {
         const userId = req.userId; // From authJwt middleware
+        const isServiceAccount = req.isServiceAccount === true;
+
+        if (isServiceAccount) {
+            const account = await db.service_accounts.findByPk(userId);
+            if (!account) {
+                return res.status(404).send({ message: "Service account not found." });
+            }
+
+            await logActivity({
+                admin_id: null,
+                action: 'LOGOUT',
+                entity: 'ServiceAccount',
+                entity_id: userId,
+                affected_user_id: null,
+                description: `Service account ${account.name} (${account.email}) logged out`,
+                ip_address: getClientIp(req),
+                user_agent: getUserAgent(req)
+            });
+
+            return res.status(200).send({
+                success: true,
+                message: "Service account logged out successfully"
+            });
+        }
+
         const user = await TblStaff.findOne({
             where: {
                 staffid: userId
@@ -350,13 +556,15 @@ exports.logout = async (req, res) => {
         }
 
         // Log activity
+        const logoutDevice = getClientDevice(req);
         await logActivity({
             admin_id: userId,
             action: 'LOGOUT',
             entity: 'User',
             entity_id: userId,
             affected_user_id: userId,
-            description: `${user.firstname} ${user.lastname} logged out`,
+            new_values: { device: logoutDevice },
+            description: `${user.firstname} ${user.lastname} logged out (${logoutDevice})`,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -409,9 +617,13 @@ exports.changePassword = async (req, res) => {
             return res.status(400).send({ message: "New password must be different from current password." });
         }
 
-        // Hash and update new password
+        // Hash and update new password, clearing temporary flag
         const hashedPassword = bcrypt.hashSync(newPassword, 8);
-        await user.update({ password: hashedPassword });
+        await user.update({
+            password: hashedPassword,
+            is_temporary_password: false,
+            last_login: new Date()
+        });
 
         // Log activity
         await logActivity({
@@ -431,6 +643,142 @@ exports.changePassword = async (req, res) => {
         });
     } catch (err) {
         res.status(500).send({ message: err.message });
+    }
+};
+
+/**
+ * Generate a temporary password and send it to user's email
+ */
+exports.forgotPassword = async (req, res) => {
+    try {
+        const { email } = req.body;
+        if (!email || !email.trim()) {
+            return res.status(400).send({ message: "Email address is required." });
+        }
+
+        const normalizedEmail = email.trim().toLowerCase();
+
+        const user = await TblStaff.findOne({
+            where: {
+                email: normalizedEmail
+            }
+        });
+
+        if (!user) {
+            const secondaryUser = await TblStaff.findOne({
+                where: db.Sequelize.where(db.Sequelize.fn('LOWER', db.Sequelize.col('secondary_email')), normalizedEmail)
+            });
+
+            if (secondaryUser && secondaryUser.email && secondaryUser.email.toLowerCase() !== normalizedEmail) {
+                return res.status(400).send({
+                    message: "Official email has been assigned to your account. Please use your official email address."
+                });
+            }
+
+            return res.status(404).send({
+                message: "No user account found with this email address."
+            });
+        }
+
+        if (user.active !== 1) {
+            return res.status(403).send({
+                message: "This account is inactive. Please contact your administrator."
+            });
+        }
+
+        // Generate an 8-character random temporary password: 'WP' + 6 alphanumeric chars
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+        let randomPart = '';
+        for (let i = 0; i < 6; i++) {
+            randomPart += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        const tempPassword = `WP${randomPart}`;
+
+        // Hash and save temporary password to database with is_temporary_password = true
+        const hashedPassword = bcrypt.hashSync(tempPassword, 8);
+        await user.update({
+            password: hashedPassword,
+            is_temporary_password: true,
+            last_login: null
+        });
+
+        // Send email with temporary password
+        const htmlBody = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; color: #1e293b; margin: 0; padding: 24px; }
+            .container { max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 16px; padding: 32px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; }
+            .logo { font-size: 24px; font-weight: 800; color: #3b82f6; margin-bottom: 20px; }
+            .title { font-size: 20px; font-weight: 700; color: #0f172a; margin-bottom: 12px; }
+            .badge { display: inline-block; background-color: #eff6ff; color: #2563eb; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 9999px; margin-bottom: 20px; }
+            .temp-box { background-color: #f1f5f9; border: 2px dashed #cbd5e1; border-radius: 12px; padding: 18px; text-align: center; margin: 24px 0; }
+            .temp-password { font-family: monospace; font-size: 26px; font-weight: 700; color: #1e293b; letter-spacing: 3px; }
+            .note { font-size: 13px; color: #64748b; line-height: 1.6; margin-top: 16px; }
+            .footer { margin-top: 32px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #94a3b8; text-align: center; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="logo">WorkPulse</div>
+            <div class="badge">Password Reset Request</div>
+            <div class="title">Hello ${user.firstname},</div>
+            <p>You recently requested a temporary password to sign in to your WorkPulse mobile account.</p>
+            <div class="temp-box">
+              <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; text-transform: uppercase; font-weight: 600;">Your Temporary Password</div>
+              <div class="temp-password">${tempPassword}</div>
+            </div>
+            <p class="note">
+              <strong>Next Steps:</strong><br>
+              1. Open the WorkPulse mobile app.<br>
+              2. Sign in using your email (<code>${user.email}</code>) and this temporary password.<br>
+              3. You will be prompted to create your new permanent password before proceeding to the dashboard.
+            </p>
+            <p class="note" style="color: #ef4444;">
+              If you did not request this password reset, please contact your system administrator immediately.
+            </p>
+            <div class="footer">
+              &copy; ${new Date().getFullYear()} WorkPulse Management. All rights reserved.
+            </div>
+          </div>
+        </body>
+        </html>
+        `;
+
+        const emailResult = await emailService.sendEmail(
+            user.email,
+            "WorkPulse - Your Temporary Password",
+            htmlBody
+        );
+
+        if (!emailResult.success) {
+            console.error("Failed to send temporary password email:", emailResult.error || emailResult.message);
+            return res.status(500).send({
+                message: "Failed to send email. Please check system email settings or contact administrator."
+            });
+        }
+
+        // Log activity
+        await logActivity({
+            admin_id: user.staffid,
+            action: 'PASSWORD_RESET_REQUESTED',
+            entity: 'User',
+            entity_id: user.staffid,
+            affected_user_id: user.staffid,
+            description: `Temporary password generated and emailed to ${user.email}`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
+        return res.status(200).send({
+            success: true,
+            message: "A temporary password has been sent to your email address."
+        });
+    } catch (err) {
+        console.error("Forgot password error:", err);
+        return res.status(500).send({ message: err.message });
     }
 };
 
@@ -503,17 +851,34 @@ exports.exchangeQRToken = async (req, res) => {
             return res.status(403).send({ message: "User account is inactive." });
         }
 
-        const mustChangePassword = !user.last_login;
-
-        // Check if declaration is signed
         const EmployeeProfile = db.employee_profiles;
         const profile = await EmployeeProfile.findOne({ where: { staff_id: user.staffid } });
-        const mustCompleteDeclaration = !profile || !profile.consent_given || !profile.signature_path;
+        const mustCompleteDeclaration = profile
+            ? (profile.onboarding_status === 'Pending_Candidate' || (!profile.consent_given && profile.onboarding_status !== 'Completed' && profile.onboarding_status !== 'Pending_HR_Approval'))
+            : (!user.role);
+
+        let mustChangePassword = !user.last_login && (!profile || profile.onboarding_status === 'Pending_Candidate');
 
         // Issue a full session token (lifetime configurable via JWT_EXPIRES_IN)
         const expiresIn = await getSessionTimeoutInSeconds();
         const sessionToken = jwt.sign({ id: user.staffid }, config.JWT_SECRET, {
             expiresIn
+        });
+
+        const userRole = user.role ? await db.roles.findByPk(user.role) : null;
+
+        // Log QR Login Activity
+        const qrLoginDevice = getClientDevice(req);
+        await logActivity({
+            admin_id: user.staffid,
+            action: 'LOGIN',
+            entity: 'User',
+            entity_id: user.staffid,
+            affected_user_id: user.staffid,
+            new_values: { login_device: qrLoginDevice, method: 'QR' },
+            description: `${user.firstname} ${user.lastname} logged in via QR (${qrLoginDevice})`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
         });
 
         res.status(200).send({
@@ -523,6 +888,10 @@ exports.exchangeQRToken = async (req, res) => {
             lastname: user.lastname,
             email: user.email,
             role: user.role,
+            can_access_attendance_portal: userRole ? (userRole.can_access_attendance_portal === true) : false,
+            work_mode: normalizeWorkMode(user.work_mode),
+            hybrid_office_days: user.hybrid_office_days || [],
+            employment_type: user.employment_type || 'Full-time',
             mustChangePassword,
             mustCompleteDeclaration
         });
@@ -622,5 +991,64 @@ exports.verifyPassword = async (req, res) => {
     } catch (err) {
         console.error("Error verifying password:", err);
         return res.status(500).send({ success: false, message: err.message });
+    }
+};
+
+/**
+ * Return the currently authenticated user's live role and permissions from Settings.
+ * GET /api/auth/me
+ */
+exports.getMe = async (req, res) => {
+    try {
+        if (req.isServiceAccount) {
+            const account = await db.service_accounts.findByPk(req.userId);
+            if (!account || !account.active) {
+                return res.status(404).send({ message: "Service account not found or inactive." });
+            }
+            const roleObj = account.role_id ? await Role.findByPk(account.role_id) : null;
+            const roleActive = roleObj && roleObj.active !== false;
+            return res.status(200).send({
+                id: account.id,
+                isServiceAccount: true,
+                role: account.role_id || null,
+                role_name: roleActive ? (roleObj.display_name || roleObj.name) : null,
+                hierarchy_level: roleActive ? roleObj.hierarchy_level : null,
+                can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
+                can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
+                can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+                can_manage_schedule: roleActive ? (roleObj.can_manage_schedule || 'none') : 'none',
+                can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
+            });
+        }
+
+        const user = await TblStaff.findByPk(req.userId, {
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'role', 'active', 'work_mode', 'hybrid_office_days']
+        });
+        if (!user || user.active == 0 || user.active === false || user.active === '0') {
+            return res.status(404).send({ message: "User not found or inactive." });
+        }
+
+        const roleObj = user.role ? await Role.findByPk(user.role) : null;
+        const roleActive = roleObj && roleObj.active !== false;
+
+        return res.status(200).send({
+            id: user.staffid,
+            staffid: user.staffid,
+            firstname: user.firstname,
+            lastname: user.lastname,
+            email: user.email,
+            isServiceAccount: false,
+            role: user.role || null,
+            role_name: roleActive ? (roleObj.display_name || roleObj.name) : null,
+            hierarchy_level: roleActive ? roleObj.hierarchy_level : null,
+            can_approve_leave: roleActive ? (roleObj.can_approve_leave || 'none') : 'none',
+            can_approve_onduty: roleActive ? (roleObj.can_approve_onduty || 'none') : 'none',
+            can_approve_timeoff: roleActive ? (roleObj.can_approve_timeoff || 'none') : 'none',
+            can_manage_schedule: roleActive ? (roleObj.can_manage_schedule || 'none') : 'none',
+            can_access_attendance_portal: roleActive ? (roleObj.can_access_attendance_portal == true) : false
+        });
+    } catch (err) {
+        console.error("Error in getMe:", err);
+        return res.status(500).send({ message: err.message });
     }
 };

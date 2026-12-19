@@ -15,6 +15,8 @@ const EmployeeExperience = db.employee_experiences;
 const EmployeeFamilyMember = db.employee_family_members;
 const EmployeeDocument = db.employee_documents;
 const Op = db.Sequelize.Op;
+const { normalizeWorkMode } = require("../utils/workmode.util");
+const { normalizeEmploymentType } = require("../utils/employmentType.util");
 
 // Helper to get error message
 const getErrorMessage = (err) => {
@@ -32,7 +34,11 @@ exports.onboardEmployee = async (req, res) => {
     const {
         // User Credentials
         firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender, abis_access, send_welcome_email,
+        work_mode, hybrid_office_days, employment_type,
         date_of_joining,
+        allocate_leaves,
+        casual_leave_days,
+        sick_leave_days,
         
         // Personal Details
         birthplace, height_weight, blood_group, date_of_birth, age, has_disability, disability_details,
@@ -105,6 +111,27 @@ exports.onboardEmployee = async (req, res) => {
         }
         const hashedPassword = bcrypt.hashSync(tempPassword, 8);
 
+        // Format work mode and hybrid in-office days
+        const selectedWorkMode = normalizeWorkMode(work_mode);
+        const selectedEmploymentType = normalizeEmploymentType(employment_type);
+        let validHybridDays = null;
+        if (selectedWorkMode === 'Hybrid') {
+            const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+            let rawDays = hybrid_office_days;
+            if (typeof rawDays === 'string') {
+                try {
+                    rawDays = JSON.parse(rawDays);
+                } catch {
+                    rawDays = rawDays.split(',').map(s => s.trim());
+                }
+            }
+            if (Array.isArray(rawDays)) {
+                validHybridDays = rawDays.filter(d => allowedDays.includes(d));
+            } else {
+                validHybridDays = [];
+            }
+        }
+
         // Create basic user
         const user = await User.create({
             firstname,
@@ -116,6 +143,9 @@ exports.onboardEmployee = async (req, res) => {
             approving_manager_id: approving_manager_id ? parseInt(approving_manager_id) : null,
             gender: gender,
             abis_access: abis_access === 'true' || abis_access === true,
+            work_mode: selectedWorkMode,
+            hybrid_office_days: validHybridDays,
+            employment_type: selectedEmploymentType,
             active: 1
         }, { transaction });
 
@@ -149,6 +179,12 @@ exports.onboardEmployee = async (req, res) => {
             const profileImageFile = req.files.find(f => f.fieldname === 'profile_image');
             if (profileImageFile) {
                 imagePath = profileImageFile.path;
+            } else {
+                // Fallback to Passport Size Photograph document if profile_image is not uploaded
+                const photoDocFile = req.files.find(f => f.fieldname === 'doc_photo' || f.fieldname === 'photo');
+                if (photoDocFile) {
+                    imagePath = photoDocFile.path;
+                }
             }
         }
 
@@ -255,17 +291,86 @@ exports.onboardEmployee = async (req, res) => {
             }
         }
 
+        // 5. Allocate casual and sick leave if requested
+        const allocatedLeavesSummary = [];
+        const shouldAllocateLeaves = allocate_leaves === true || allocate_leaves === 'true';
+        if (shouldAllocateLeaves) {
+            const casualDays = parseInt(casual_leave_days !== undefined && casual_leave_days !== '' ? casual_leave_days : 6);
+            const sickDays = parseInt(sick_leave_days !== undefined && sick_leave_days !== '' ? sick_leave_days : 6);
+
+            // 1. Allocate Casual Leave
+            if (!isNaN(casualDays) && casualDays > 0) {
+                const casualLeaveType = await LeaveType.findOne({
+                    where: {
+                        name: { [Op.like]: '%Casual%' },
+                        status: true
+                    },
+                    transaction
+                });
+
+                if (casualLeaveType) {
+                    const existingAssignment = await UserLeaveType.findOne({
+                        where: { user_id: user.staffid, leave_type_id: casualLeaveType.id },
+                        transaction
+                    });
+
+                    if (existingAssignment) {
+                        await existingAssignment.update({ days_allowed: casualDays }, { transaction });
+                    } else {
+                        await UserLeaveType.create({
+                            user_id: user.staffid,
+                            leave_type_id: casualLeaveType.id,
+                            days_allowed: casualDays,
+                            days_used: 0
+                        }, { transaction });
+                    }
+                    allocatedLeavesSummary.push(`${casualDays} days Casual Leave`);
+                }
+            }
+
+            // 2. Allocate Sick Leave
+            if (!isNaN(sickDays) && sickDays > 0) {
+                const sickLeaveType = await LeaveType.findOne({
+                    where: {
+                        name: { [Op.like]: '%Sick%' },
+                        status: true
+                    },
+                    transaction
+                });
+
+                if (sickLeaveType) {
+                    const existingAssignment = await UserLeaveType.findOne({
+                        where: { user_id: user.staffid, leave_type_id: sickLeaveType.id },
+                        transaction
+                    });
+
+                    if (existingAssignment) {
+                        await existingAssignment.update({ days_allowed: sickDays }, { transaction });
+                    } else {
+                        await UserLeaveType.create({
+                            user_id: user.staffid,
+                            leave_type_id: sickLeaveType.id,
+                            days_allowed: sickDays,
+                            days_used: 0
+                        }, { transaction });
+                    }
+                    allocatedLeavesSummary.push(`${sickDays} days Sick Leave`);
+                }
+            }
+        }
+
         // Commit transaction
         await transaction.commit();
 
         // Log administrative action
+        const leavesNote = allocatedLeavesSummary.length > 0 ? ` (${allocatedLeavesSummary.join(', ')} allocated)` : '';
         await logActivity({
             admin_id: req.userId,
             action: "CREATE",
             entity: "UserOnboarding",
             entity_id: user.staffid,
             affected_user_id: user.staffid,
-            description: `Onboarded new employee ${user.firstname} ${user.lastname} via Onboard Manually method`,
+            description: `Onboarded new employee ${user.firstname} ${user.lastname} via Onboard Manually method${leavesNote}`,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -318,7 +423,7 @@ exports.onboardEmployee = async (req, res) => {
         }
 
         res.status(201).send({
-            message: "Employee successfully onboarded.",
+            message: `Employee successfully onboarded.${allocatedLeavesSummary.length > 0 ? ` Allocated ${allocatedLeavesSummary.join(' and ')}.` : ''}`,
             staffid: user.staffid,
             firstname: user.firstname,
             lastname: user.lastname,
@@ -343,7 +448,7 @@ exports.getEmployeeExtendedProfile = async (req, res) => {
 
     try {
         const user = await User.findByPk(id, {
-            attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'gender', 'last_login', 'abis_access', 'face_image_path', 'face_registered_at'],
+            attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'gender', 'last_login', 'abis_access', 'face_image_path', 'face_registered_at', 'work_mode', 'hybrid_office_days', 'employment_type'],
             include: [
                 { model: EmployeeProfile, as: 'profile_info' },
                 { model: EmployeeEducation, as: 'educations' },
@@ -367,6 +472,31 @@ exports.getEmployeeExtendedProfile = async (req, res) => {
             });
         }
 
+        // Fallback to Passport Size Photograph document if profile_info.image_path is not uploaded
+        if ((!user.profile_info || !user.profile_info.image_path) && user.documents) {
+            const photoDoc = user.documents.find(d => d.document_type === 'photo');
+            if (photoDoc) {
+                if (!user.profile_info) {
+                    user.setDataValue('profile_info', { image_path: photoDoc.file_path });
+                } else {
+                    user.profile_info.image_path = photoDoc.file_path;
+                }
+            }
+        }
+
+        // Only Super Admin (hierarchy_level === 0) can see registered face biometric data and mobile unique details
+        const isCallerSuperAdmin = callerRole && callerRole.hierarchy_level === 0;
+        if (!isCallerSuperAdmin) {
+            user.setDataValue('face_image_path', null);
+            user.setDataValue('face_registered_at', null);
+            user.setDataValue('bound_device', null);
+        } else {
+            const activeDevice = await db.employee_devices.findOne({
+                where: { staff_id: user.staffid, is_active: true }
+            });
+            user.setDataValue('bound_device', activeDevice);
+        }
+
         res.status(200).send(user);
 
     } catch (err) {
@@ -384,6 +514,7 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
     const {
         // User Credentials
         firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender, active, abis_access,
+        work_mode, hybrid_office_days, employment_type,
         date_of_joining,
         
         // Personal Details
@@ -425,6 +556,24 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             return res.status(403).send({
                 message: "Access denied. You do not have permission to modify higher hierarchy profiles."
             });
+        }
+
+        // Scope check: users editing via can_manage_users='subordinates' can only edit direct subordinates
+        const hasFullEditAccess = callerRole && (
+            callerRole.can_manage_onboarding === true ||
+            callerRole.can_manage_users === 'all' ||
+            callerRole.hierarchy_level === 0
+        );
+        if (!hasFullEditAccess) {
+            const isSubordinate = callerRole &&
+                callerRole.can_manage_users === 'subordinates' &&
+                parseInt(user.approving_manager_id) === parseInt(req.userId);
+            if (!isSubordinate) {
+                await transaction.rollback();
+                return res.status(403).send({
+                    message: "Access denied. You can only edit profiles of your subordinates."
+                });
+            }
         }
 
         // Validate basic fields
@@ -471,9 +620,125 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             active: active !== undefined ? parseInt(active) : user.active
         };
 
+        // Capture diffs for change history
+        const oldVals = {};
+        const newVals = {};
+        const changeDescriptions = [];
+
+        // Core user field diffs
+        if (firstname && firstname.trim() !== (user.firstname || '').trim()) {
+            oldVals.firstname = user.firstname;
+            newVals.firstname = firstname.trim();
+            changeDescriptions.push('first name');
+        }
+        if (lastname && lastname.trim() !== (user.lastname || '').trim()) {
+            oldVals.lastname = user.lastname;
+            newVals.lastname = lastname.trim();
+            changeDescriptions.push('last name');
+        }
+        if (email && email.trim() !== (user.email || '').trim()) {
+            oldVals.email = user.email;
+            newVals.email = email.trim();
+            changeDescriptions.push('email');
+        }
+        if (secondary_email !== undefined && (secondary_email || '').trim() !== (user.secondary_email || '').trim()) {
+            oldVals.secondary_email = user.secondary_email || 'None';
+            newVals.secondary_email = secondary_email || 'None';
+            changeDescriptions.push('secondary email');
+        }
+        if (gender && gender !== user.gender) {
+            oldVals.gender = user.gender || 'None';
+            newVals.gender = gender;
+            changeDescriptions.push('gender');
+        }
+        if (abis_access !== undefined) {
+            const newAbis = (abis_access === 'true' || abis_access === true);
+            const oldAbis = Boolean(user.abis_access);
+            if (newAbis !== oldAbis) {
+                oldVals.abis_access = oldAbis;
+                newVals.abis_access = newAbis;
+                changeDescriptions.push('ABIS access');
+            }
+        }
+        if (active !== undefined && parseInt(active) !== user.active) {
+            oldVals.active = user.active === 1;
+            newVals.active = parseInt(active) === 1;
+            changeDescriptions.push(parseInt(active) === 1 ? 'activated account' : 'deactivated account');
+        }
+
+        // Manager diff
+        const oldMgrId = user.approving_manager_id;
+        const newMgrId = updateUserData.approving_manager_id;
+        if (oldMgrId !== newMgrId) {
+            let oldMgrName = 'None';
+            let newMgrName = 'None';
+            if (oldMgrId) {
+                const m = await User.findByPk(oldMgrId);
+                oldMgrName = m ? `${m.firstname} ${m.lastname}` : `User #${oldMgrId}`;
+            }
+            if (newMgrId) {
+                const m = await User.findByPk(newMgrId);
+                newMgrName = m ? `${m.firstname} ${m.lastname}` : `User #${newMgrId}`;
+            }
+            oldVals.approving_manager = oldMgrName;
+            newVals.approving_manager = newMgrName;
+            changeDescriptions.push(`reporting manager from "${oldMgrName}" to "${newMgrName}"`);
+        }
+
+        // Role diff
+        if (user.role !== roleInt) {
+            const oldR = await Role.findByPk(user.role);
+            const oldRName = oldR ? (oldR.display_name || oldR.name) : `Role #${user.role}`;
+            const newRName = newRole ? (newRole.display_name || newRole.name) : `Role #${roleInt}`;
+            oldVals.role = oldRName;
+            newVals.role = newRName;
+            changeDescriptions.push(`role from "${oldRName}" to "${newRName}"`);
+        }
+
+        if (work_mode !== undefined) {
+            const selectedWorkMode = normalizeWorkMode(work_mode);
+            updateUserData.work_mode = selectedWorkMode;
+            if (user.work_mode !== selectedWorkMode) {
+                oldVals.work_mode = user.work_mode || 'None';
+                newVals.work_mode = selectedWorkMode;
+                changeDescriptions.push(`work mode to "${selectedWorkMode}"`);
+            }
+
+            if (selectedWorkMode === 'Hybrid') {
+                const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+                let rawDays = hybrid_office_days !== undefined ? hybrid_office_days : user.hybrid_office_days;
+                if (typeof rawDays === 'string') {
+                    try {
+                        rawDays = JSON.parse(rawDays);
+                    } catch {
+                        rawDays = rawDays.split(',').map(s => s.trim());
+                    }
+                }
+                if (Array.isArray(rawDays)) {
+                    updateUserData.hybrid_office_days = rawDays.filter(d => allowedDays.includes(d));
+                } else {
+                    updateUserData.hybrid_office_days = [];
+                }
+            } else {
+                updateUserData.hybrid_office_days = null;
+            }
+        }
+
+        if (employment_type !== undefined) {
+            const selectedEmpType = normalizeEmploymentType(employment_type);
+            updateUserData.employment_type = selectedEmpType;
+            if (user.employment_type !== selectedEmpType) {
+                oldVals.employment_type = user.employment_type || 'Full-time';
+                newVals.employment_type = selectedEmpType;
+                changeDescriptions.push(`employment type to "${selectedEmpType}"`);
+            }
+        }
+
         if (password) {
             updateUserData.password = bcrypt.hashSync(password, 8);
             updateUserData.last_login = null; // Force password change on next login
+            newVals.password_changed = true;
+            changeDescriptions.push('password updated');
         }
 
         await user.update(updateUserData, { transaction });
@@ -534,6 +799,23 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             }
         }
 
+        // If profile image is not uploaded, check if doc_photo is uploaded or exists
+        if (!profileImagePath) {
+            const photoDocFile = req.files ? req.files.find(f => f.fieldname === 'doc_photo' || f.fieldname === 'photo') : null;
+            if (photoDocFile) {
+                profileImagePath = photoDocFile.path;
+            } else if (image_path !== '') {
+                const existingPhotoDoc = await EmployeeDocument.findOne({
+                    where: { staff_id: id, document_type: 'photo' },
+                    order: [['id', 'DESC']],
+                    transaction
+                });
+                if (existingPhotoDoc) {
+                    profileImagePath = existingPhotoDoc.file_path;
+                }
+            }
+        }
+
         const profileData = {
             birthplace,
             height_weight,
@@ -563,11 +845,76 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             bank_account_number,
             bank_ifsc_code,
             bank_name_address,
-            consent_given: consent_given === 'true' || consent_given === true,
-            signature_name,
-            signature_path: signaturePath,
-            onboarding_place
+            consent_given: consent_given !== undefined ? (consent_given === 'true' || consent_given === true) : (profile ? profile.consent_given : false),
+            signature_name: (signature_name && signature_name.trim()) ? signature_name.trim() : (profile ? profile.signature_name : null),
+            signature_path: signaturePath || (profile ? profile.signature_path : null),
+            onboarding_place: (onboarding_place && onboarding_place.trim()) ? onboarding_place.trim() : (profile ? profile.onboarding_place : null)
         };
+
+        // Compare profile fields
+        const profileFieldLabels = {
+            date_of_joining: 'date of joining',
+            date_of_birth: 'date of birth',
+            birthplace: 'birth place',
+            height_weight: 'height & weight',
+            blood_group: 'blood group',
+            marital_status: 'marital status',
+            no_of_children: 'number of children',
+            hobbies: 'hobbies',
+            nationality: 'nationality',
+            religion: 'religion',
+            present_address: 'present address',
+            present_contact_no: 'present contact',
+            permanent_address: 'permanent address',
+            permanent_contact_no: 'permanent contact',
+            father_name: 'father name',
+            father_age: 'father age',
+            father_occupation: 'father occupation',
+            father_work_status: 'father work status',
+            mother_name: 'mother name',
+            mother_age: 'mother age',
+            mother_occupation: 'mother occupation',
+            bank_account_number: 'bank account number',
+            bank_ifsc_code: 'bank IFSC code',
+            bank_name_address: 'bank name & branch',
+            onboarding_place: 'joining location'
+        };
+
+        const normalizeVal = (v) => {
+            if (v === null || v === undefined) return '';
+            if (v instanceof Date) return v.toISOString().split('T')[0];
+            return String(v).trim();
+        };
+
+        if (profile) {
+            for (const [fKey, fLabel] of Object.entries(profileFieldLabels)) {
+                if (profileData[fKey] !== undefined) {
+                    const oldV = normalizeVal(profile[fKey]);
+                    const newV = normalizeVal(profileData[fKey]);
+                    if (oldV !== newV) {
+                        oldVals[fKey] = profile[fKey] || 'None';
+                        newVals[fKey] = profileData[fKey] || 'None';
+                        changeDescriptions.push(fLabel);
+                    }
+                }
+            }
+
+            if (profileData.has_disability !== undefined) {
+                const oldDis = Boolean(profile.has_disability);
+                const newDis = Boolean(profileData.has_disability);
+                if (oldDis !== newDis) {
+                    oldVals.has_disability = oldDis;
+                    newVals.has_disability = newDis;
+                    changeDescriptions.push('disability status');
+                }
+            }
+
+            if (profileImagePath && profile.image_path !== profileImagePath) {
+                oldVals.profile_image = profile.image_path ? 'Previous photo' : 'None';
+                newVals.profile_image = 'New photo uploaded';
+                changeDescriptions.push('profile photo');
+            }
+        }
 
         if (profile) {
             await profile.update(profileData, { transaction });
@@ -636,6 +983,10 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
         if (req.files && req.files.length > 0) {
             const nonImageFiles = req.files.filter(file => file.fieldname !== 'profile_image');
             if (nonImageFiles.length > 0) {
+                const docNames = nonImageFiles.map(f => f.fieldname.replace(/^doc_/, "")).join(', ');
+                newVals.documents = `Uploaded: ${docNames}`;
+                changeDescriptions.push(`documents (${docNames})`);
+
                 // Delete previous physical file and DB record of same type to prevent duplicates
                 for (const file of nonImageFiles) {
                     const docType = file.fieldname.replace(/^doc_/, "");
@@ -671,14 +1022,30 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
 
         await transaction.commit();
 
-        // Log admin update
+        // Log admin update with diffs
+        const hasOrgChanges = Boolean(newVals.approving_manager || newVals.role || newVals.work_mode || newVals.employment_type || newVals.active !== undefined);
+        
+        // Build clear, informative description
+        let description = '';
+        if (changeDescriptions.length === 0) {
+            description = `Profile reviewed and saved with no changes for employee ${user.firstname} ${user.lastname}`;
+        } else if (changeDescriptions.length <= 4) {
+            description = `Updated ${changeDescriptions.join(', ')} for employee ${user.firstname} ${user.lastname}`;
+        } else {
+            const firstFew = changeDescriptions.slice(0, 3).join(', ');
+            const remaining = changeDescriptions.length - 3;
+            description = `Updated ${firstFew} and ${remaining} more field(s) for employee ${user.firstname} ${user.lastname}`;
+        }
+
         await logActivity({
             admin_id: req.userId,
             action: "UPDATE",
-            entity: "UserOnboarding",
+            entity: hasOrgChanges ? "User" : "UserOnboarding",
             entity_id: id,
             affected_user_id: id,
-            description: `Updated extended joining profile for employee ${user.firstname} ${user.lastname}`,
+            old_values: Object.keys(oldVals).length > 0 ? oldVals : null,
+            new_values: Object.keys(newVals).length > 0 ? newVals : null,
+            description,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -779,6 +1146,18 @@ exports.getMyProfile = async (req, res) => {
             return res.status(404).send({ message: "Employee profile not found." });
         }
 
+        // Fallback to Passport Size Photograph document if profile_info.image_path is not uploaded
+        if ((!user.profile_info || !user.profile_info.image_path) && user.documents) {
+            const photoDoc = user.documents.find(d => d.document_type === 'photo');
+            if (photoDoc) {
+                if (!user.profile_info) {
+                    user.setDataValue('profile_info', { image_path: photoDoc.file_path });
+                } else {
+                    user.profile_info.image_path = photoDoc.file_path;
+                }
+            }
+        }
+
         res.status(200).send(user);
 
     } catch (err) {
@@ -842,9 +1221,16 @@ exports.completeEmployeeDeclaration = async (req, res) => {
                 return res.status(400).send({ message: "Password must be at least 6 characters long." });
             }
             const hashedPassword = bcrypt.hashSync(password, 8);
-            await user.update({ password: hashedPassword, last_login: new Date() }, { transaction });
+            await user.update({
+                password: hashedPassword,
+                is_temporary_password: false,
+                last_login: new Date()
+            }, { transaction });
         } else {
-            await user.update({ last_login: new Date() }, { transaction });
+            await user.update({
+                is_temporary_password: false,
+                last_login: new Date()
+            }, { transaction });
         }
 
         // 2. Update core user details if provided
@@ -911,12 +1297,15 @@ exports.completeEmployeeDeclaration = async (req, res) => {
             bank_name_address: bank_name_address !== undefined ? bank_name_address : (profile ? profile.bank_name_address : null),
         };
 
-        if (signature_data) {
+        if (signature_data || consent_given === true || consent_given === 'true' || hasExistingDeclaration) {
             profileData.consent_given = true;
-            profileData.signature_name = signature_name;
-            profileData.signature_path = signaturePath;
-            profileData.signature_date = new Date();
-            profileData.onboarding_place = onboarding_place;
+            profileData.signature_name = (signature_name && signature_name.trim()) ? signature_name.trim() : (profile ? profile.signature_name : null);
+            profileData.signature_path = signaturePath || (profile ? profile.signature_path : null);
+            profileData.signature_date = (profile && profile.signature_date) ? profile.signature_date : new Date();
+            profileData.onboarding_place = (onboarding_place && onboarding_place.trim()) ? onboarding_place.trim() : (profile ? profile.onboarding_place : null);
+            if (!profile || profile.onboarding_status === 'Pending_Candidate') {
+                profileData.onboarding_status = 'Pending_HR_Approval';
+            }
         }
 
         if (profile) {
@@ -1045,8 +1434,8 @@ exports.inviteCandidate = async (req, res) => {
             });
         }
 
-        // Generate temporary placeholder password
-        const tempPassword = require('crypto').randomBytes(16).toString('hex');
+        // Generate readable temporary password (8 characters) for employee self-service login
+        const tempPassword = require('crypto').randomBytes(4).toString('hex');
         const hashedPassword = bcrypt.hashSync(tempPassword, 8);
 
         const user = await User.create({
@@ -1058,7 +1447,8 @@ exports.inviteCandidate = async (req, res) => {
             role: null,
             approving_manager_id: null,
             gender,
-            active: 1
+            active: 1,
+            is_temporary_password: true
         }, { transaction });
 
         const onboardingToken = require('crypto').randomBytes(32).toString('hex');
@@ -1089,15 +1479,40 @@ exports.inviteCandidate = async (req, res) => {
         const inviteLink = `${appUrl}/candidate-onboarding?token=${onboardingToken}`;
         const emailSubject = "WorkPulse - Complete Your Onboarding Profile";
         const emailBody = `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-                <h2>Welcome to the Team, ${firstname}!</h2>
-                <p>We are excited to have you onboard. Please complete your extended joining form and sign the employment declaration by clicking the link below:</p>
-                <div style="margin: 30px 0;">
-                    <a href="${inviteLink}" style="background-color: #4f46e5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold;">Complete Onboarding Profile</a>
+            <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 30px; border: 1px solid #f1f5f9; border-radius: 16px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05); background-color: #ffffff;">
+                <div style="text-align: center; margin-bottom: 30px;">
+                    <h1 style="color: #4f46e5; margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.05em;">WorkPulse</h1>
+                    <p style="color: #64748b; font-size: 14px; margin-top: 5px;">Your Employee Management & Collaboration Hub</p>
                 </div>
-                <p>If the button doesn't work, copy and paste this link into your browser:</p>
-                <p style="word-break: break-all; color: #666; font-size: 14px;">${inviteLink}</p>
-                <p>Thank you,<br/>Human Resources</p>
+                <div style="background-color: #faf5ff; border: 1px solid #f3e8ff; border-radius: 12px; padding: 20px; margin-bottom: 25px;">
+                    <h2 style="color: #581c87; margin-top: 0; font-size: 18px; font-weight: 700;">Welcome to the Team, ${firstname}!</h2>
+                    <p style="color: #6b21a8; font-size: 14px; line-height: 1.5; margin-bottom: 0;">
+                        We are excited to have you onboard. You can now log into WorkPulse with your temporary credentials to fill in your personal details, sign your employment declaration, and set your permanent password.
+                    </p>
+                </div>
+                <div style="margin-bottom: 25px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px;">
+                    <h3 style="color: #1e293b; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">Your Temporary Login Credentials</h3>
+                    <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                        <tr>
+                            <td style="padding: 6px 0; color: #64748b; width: 130px; font-weight: 500;">Login Email:</td>
+                            <td style="padding: 6px 0; color: #1e293b; font-weight: 600;">${personal_email}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Temp Password:</td>
+                            <td style="padding: 6px 0; color: #e11d48; font-family: monospace; font-weight: 700; font-size: 15px;">${tempPassword}</td>
+                        </tr>
+                    </table>
+                </div>
+                <div style="text-align: center; margin: 30px 0;">
+                    <a href="${appUrl}/login" style="background-color: #4f46e5; color: #ffffff; padding: 14px 28px; font-weight: 700; font-size: 14px; text-decoration: none; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(79, 70, 229, 0.25); display: inline-block;">Log In & Complete Profile</a>
+                </div>
+                <p style="font-size: 13px; color: #64748b; text-align: center;">
+                    Alternatively, you can access the direct form link: <a href="${inviteLink}" style="color: #4f46e5; font-weight: 600;">Direct Onboarding Link</a>
+                </p>
+                <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8; margin-top: 25px;">
+                    <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
+                    <p style="margin: 5px 0 0;">WorkPulse Security Team © 2026</p>
+                </div>
             </div>
         `;
         
@@ -1229,6 +1644,14 @@ exports.submitCandidateForm = async (req, res) => {
             calculatedAge = ageVal;
         }
 
+        let candidatePhotoPath = profile.image_path || null;
+        if (!candidatePhotoPath && req.files && req.files.length > 0) {
+            const photoFile = req.files.find(f => f.fieldname === 'doc_photo' || f.fieldname === 'photo');
+            if (photoFile) {
+                candidatePhotoPath = photoFile.path;
+            }
+        }
+
         await profile.update({
             birthplace, height_weight, blood_group, date_of_birth: date_of_birth || null, age: calculatedAge,
             has_disability: has_disability === 'true' || has_disability === true, disability_details,
@@ -1239,7 +1662,8 @@ exports.submitCandidateForm = async (req, res) => {
             bank_account_number, bank_ifsc_code, bank_name_address,
             consent_given: true, signature_name, signature_path: signaturePath, signature_date: new Date(), onboarding_place,
             onboarding_status: 'Pending_HR_Approval',
-            onboarding_token: null // invalidate token
+            onboarding_token: null, // invalidate token
+            ...(candidatePhotoPath ? { image_path: candidatePhotoPath } : {})
         }, { transaction });
 
         // Update arrays (educations, experiences, family_members)
@@ -1316,7 +1740,19 @@ exports.submitCandidateForm = async (req, res) => {
  */
 exports.approveCandidateOnboarding = async (req, res) => {
     const { id } = req.params;
-    const { email, role, approving_manager_id, abis_access, date_of_joining } = req.body;
+    const {
+        email,
+        role,
+        approving_manager_id,
+        abis_access,
+        date_of_joining,
+        allocate_leaves,
+        casual_leave_days,
+        sick_leave_days,
+        work_mode,
+        hybrid_office_days,
+        employment_type
+    } = req.body;
 
     if (!email || !role || !approving_manager_id || !date_of_joining) {
         return res.status(400).send({ message: "Official email, role, reporting manager assignment, and date of joining are required." });
@@ -1371,37 +1807,152 @@ exports.approveCandidateOnboarding = async (req, res) => {
             });
         }
 
-        // Generate random temporary password for real login
-        const tempPassword = require('crypto').randomBytes(4).toString('hex'); // 8 characters
-        const hashedPassword = bcrypt.hashSync(tempPassword, 8);
+        // Format work mode and hybrid office days
+        const selectedWorkMode = work_mode !== undefined ? normalizeWorkMode(work_mode) : normalizeWorkMode(user.work_mode);
+        const selectedEmploymentType = employment_type !== undefined ? normalizeEmploymentType(employment_type) : normalizeEmploymentType(user.employment_type);
+        let validHybridDays = null;
+        if (selectedWorkMode === 'Hybrid') {
+            const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+            let rawDays = hybrid_office_days !== undefined ? hybrid_office_days : user.hybrid_office_days;
+            if (typeof rawDays === 'string') {
+                try {
+                    rawDays = JSON.parse(rawDays);
+                } catch {
+                    rawDays = rawDays.split(',').map(s => s.trim());
+                }
+            }
+            if (Array.isArray(rawDays)) {
+                validHybridDays = rawDays.filter(d => allowedDays.includes(d));
+            }
+        }
+
+        // Only generate random temporary password if user hasn't set their permanent password yet or reset was explicitly requested
+        const shouldResetPassword = req.body.reset_password === true || user.is_temporary_password;
+        let tempPassword = null;
+        let passwordUpdate = {};
+        if (shouldResetPassword) {
+            tempPassword = require('crypto').randomBytes(4).toString('hex'); // 8 characters
+            passwordUpdate = {
+                password: bcrypt.hashSync(tempPassword, 8),
+                is_temporary_password: true,
+                last_login: null
+            };
+        }
 
         const oldPersonalEmail = user.email;
         const newSecondaryEmail = oldPersonalEmail !== email ? oldPersonalEmail : user.secondary_email;
 
-        // Update user to have credentials and new password
+        // Update user to have credentials and assigned role
         await user.update({
             email,
             secondary_email: newSecondaryEmail,
             role: roleInt,
             approving_manager_id: approving_manager_id ? parseInt(approving_manager_id) : null,
             abis_access: abis_access === 'true' || abis_access === true,
-            password: hashedPassword,
-            last_login: null
+            work_mode: selectedWorkMode,
+            hybrid_office_days: validHybridDays,
+            employment_type: selectedEmploymentType,
+            ...passwordUpdate
         }, { transaction });
 
+        let approvedImagePath = profile.image_path;
+        if (!approvedImagePath) {
+            const photoDoc = await EmployeeDocument.findOne({
+                where: { staff_id: id, document_type: 'photo' },
+                order: [['id', 'DESC']],
+                transaction
+            });
+            if (photoDoc) {
+                approvedImagePath = photoDoc.file_path;
+            }
+        }
+
         // Change status
-        await profile.update({ onboarding_status: 'Completed', date_of_joining }, { transaction });
+        await profile.update({
+            onboarding_status: 'Completed',
+            date_of_joining,
+            ...(approvedImagePath ? { image_path: approvedImagePath } : {})
+        }, { transaction });
+
+        // Allocate casual and sick leave if requested
+        const allocatedLeavesSummary = [];
+        const shouldAllocateLeaves = allocate_leaves === true || allocate_leaves === 'true';
+        if (shouldAllocateLeaves) {
+            const casualDays = parseInt(casual_leave_days !== undefined ? casual_leave_days : 6);
+            const sickDays = parseInt(sick_leave_days !== undefined ? sick_leave_days : 6);
+
+            // 1. Allocate Casual Leave
+            if (!isNaN(casualDays) && casualDays > 0) {
+                const casualLeaveType = await LeaveType.findOne({
+                    where: {
+                        name: { [Op.like]: '%Casual%' },
+                        status: true
+                    },
+                    transaction
+                });
+
+                if (casualLeaveType) {
+                    const existingAssignment = await UserLeaveType.findOne({
+                        where: { user_id: id, leave_type_id: casualLeaveType.id },
+                        transaction
+                    });
+
+                    if (existingAssignment) {
+                        await existingAssignment.update({ days_allowed: casualDays }, { transaction });
+                    } else {
+                        await UserLeaveType.create({
+                            user_id: id,
+                            leave_type_id: casualLeaveType.id,
+                            days_allowed: casualDays,
+                            days_used: 0
+                        }, { transaction });
+                    }
+                    allocatedLeavesSummary.push(`${casualDays} days Casual Leave`);
+                }
+            }
+
+            // 2. Allocate Sick Leave
+            if (!isNaN(sickDays) && sickDays > 0) {
+                const sickLeaveType = await LeaveType.findOne({
+                    where: {
+                        name: { [Op.like]: '%Sick%' },
+                        status: true
+                    },
+                    transaction
+                });
+
+                if (sickLeaveType) {
+                    const existingAssignment = await UserLeaveType.findOne({
+                        where: { user_id: id, leave_type_id: sickLeaveType.id },
+                        transaction
+                    });
+
+                    if (existingAssignment) {
+                        await existingAssignment.update({ days_allowed: sickDays }, { transaction });
+                    } else {
+                        await UserLeaveType.create({
+                            user_id: id,
+                            leave_type_id: sickLeaveType.id,
+                            days_allowed: sickDays,
+                            days_used: 0
+                        }, { transaction });
+                    }
+                    allocatedLeavesSummary.push(`${sickDays} days Sick Leave`);
+                }
+            }
+        }
 
         await transaction.commit();
 
         // Log approval action
+        const leavesNote = allocatedLeavesSummary.length > 0 ? ` (${allocatedLeavesSummary.join(', ')} allocated)` : '';
         await logActivity({
             admin_id: req.userId,
             action: "APPROVE",
             entity: "UserOnboarding",
             entity_id: user.staffid,
             affected_user_id: user.staffid,
-            description: `Approved Self-service onboarding for employee ${user.firstname} ${user.lastname}`,
+            description: `Approved Self-service onboarding for employee ${user.firstname} ${user.lastname}${leavesNote}`,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -1419,24 +1970,29 @@ exports.approveCandidateOnboarding = async (req, res) => {
                     <div style="background-color: #faf5ff; border: 1px solid #f3e8ff; border-radius: 12px; padding: 20px; margin-bottom: 25px;">
                         <h2 style="color: #581c87; margin-top: 0; font-size: 18px; font-weight: 700;">Welcome to the Team, ${user.firstname}!</h2>
                         <p style="color: #6b21a8; font-size: 14px; line-height: 1.5; margin-bottom: 0;">
-                            Your profile has been approved by Human Resources. To activate your account, please log in and set your new password. (You have already completed the declaration.)
+                            Your profile and role assignment have been finalized and approved by Human Resources.
                         </p>
                     </div>
                     <div style="margin-bottom: 25px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px;">
-                        <h3 style="color: #1e293b; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">Your Temporary Login Credentials</h3>
+                        <h3 style="color: #1e293b; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 0; margin-bottom: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">Your Account Details</h3>
                         <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
                             <tr>
-                                <td style="padding: 6px 0; color: #64748b; width: 120px; font-weight: 500;">Primary Email:</td>
+                                <td style="padding: 6px 0; color: #64748b; width: 140px; font-weight: 500;">Official Email:</td>
                                 <td style="padding: 6px 0; color: #1e293b; font-weight: 600;">${user.email}</td>
                             </tr>
+                            ${tempPassword ? `
                             <tr>
                                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Temp Password:</td>
                                 <td style="padding: 6px 0; color: #e11d48; font-family: monospace; font-weight: 700; font-size: 15px;">${tempPassword}</td>
-                            </tr>
+                            </tr>` : `
+                            <tr>
+                                <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Password:</td>
+                                <td style="padding: 6px 0; color: #059669; font-weight: 600;">Your established password</td>
+                            </tr>`}
                         </table>
                     </div>
                     <div style="text-align: center; margin: 35px 0;">
-                        <a href="${appUrl}/login" style="background-color: #4f46e5; color: #ffffff; padding: 14px 30px; font-weight: 700; font-size: 14px; text-decoration: none; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(79, 70, 229, 0.25); display: inline-block;">Log In & Activate Profile</a>
+                        <a href="${appUrl}/login" style="background-color: #4f46e5; color: #ffffff; padding: 14px 30px; font-weight: 700; font-size: 14px; text-decoration: none; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(79, 70, 229, 0.25); display: inline-block;">Log In to WorkPulse</a>
                     </div>
                     <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8;">
                         <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
@@ -1452,7 +2008,9 @@ exports.approveCandidateOnboarding = async (req, res) => {
             console.error("Failed to send welcome email upon approval:", emailErr);
         }
 
-        res.status(200).send({ message: "Profile approved successfully. Welcome email sent." });
+        res.status(200).send({
+            message: `Profile approved successfully.${allocatedLeavesSummary.length > 0 ? ` Allocated ${allocatedLeavesSummary.join(' and ')}.` : ''} Welcome email sent.`
+        });
     } catch (err) {
         console.error("Error approving candidate onboarding:", err);
         await transaction.rollback();
@@ -1478,9 +2036,10 @@ exports.resendWelcomeEmail = async (req, res) => {
         const tempPassword = require('crypto').randomBytes(4).toString('hex');
         const hashedPassword = bcrypt.hashSync(tempPassword, 8);
 
-        // Update the password in database and reset last_login to null
+        // Update the password in database, set temporary password flag, and reset last_login to null
         await user.update({
             password: hashedPassword,
+            is_temporary_password: true,
             last_login: null
         });
 

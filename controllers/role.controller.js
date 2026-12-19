@@ -2,6 +2,7 @@ const db = require("../models");
 const Role = db.roles;
 const User = db.user;
 const { Op } = require("sequelize");
+const { logActivity, getClientIp, getUserAgent } = require("../utils/activity.logger");
 
 // Get all roles
 exports.findAll = async (req, res) => {
@@ -59,22 +60,29 @@ exports.create = async (req, res) => {
             can_approve_timeoff,
             can_manage_users,
             can_view_users,
+            can_view_change_history,
             can_manage_leave_types,
+            can_manage_holidays,
             can_view_reports,
             can_manage_active_onduty,
             can_manage_schedule,
             can_view_activities,
             can_access_webapp,
+            can_view_dashboard,
             can_manage_roles,
             can_manage_service_accounts,
+            can_manage_modules,
             can_manage_email_settings,
             can_manage_onboarding,
+            can_manage_manual_attendance,
             can_view_birthdays,
             can_view_anniversaries,
             can_manage_system_settings,
             can_access_attendance_portal,
             can_view_attendance_report,
             can_manage_attendance,
+            can_edit_attendance,
+            can_delete_attendance,
             active
         } = req.body;
 
@@ -104,24 +112,45 @@ exports.create = async (req, res) => {
             can_approve_timeoff: can_approve_timeoff || 'none',
             can_manage_users: can_manage_users || 'none',
             can_view_users: can_view_users || 'none',
+            can_view_change_history: can_view_change_history || 'none',
             can_view_reports: can_view_reports || 'none',
             can_manage_active_onduty: can_manage_active_onduty || 'none',
             can_manage_schedule: can_manage_schedule || 'none',
             can_view_activities: can_view_activities || 'none',
             // Global permissions - boolean
             can_manage_leave_types: can_manage_leave_types || false,
+            can_manage_holidays: can_manage_holidays || false,
             can_access_webapp: can_access_webapp || false,
+            can_view_dashboard: can_view_dashboard !== undefined ? can_view_dashboard : false,
             can_manage_roles: can_manage_roles || false,
             can_manage_service_accounts: can_manage_service_accounts || false,
+            can_manage_modules: can_manage_modules || false,
             can_manage_email_settings: can_manage_email_settings || false,
             can_manage_onboarding: (name === 'manager' || name === 'employee') ? false : (can_manage_onboarding || false),
+            can_manage_manual_attendance: can_manage_manual_attendance || false,
             can_view_birthdays: can_view_birthdays || false,
             can_view_anniversaries: can_view_anniversaries || false,
             can_manage_system_settings: can_manage_system_settings || 'none',
             can_access_attendance_portal: can_access_attendance_portal || false,
             can_view_attendance_report: can_view_attendance_report || 'none',
-            can_manage_attendance: can_manage_attendance || 'none',
+            can_edit_attendance: can_edit_attendance || 'none',
+            can_delete_attendance: can_delete_attendance || 'none',
+            can_manage_attendance: (
+                (can_edit_attendance === 'all' || can_delete_attendance === 'all') ? 'all' :
+                (can_edit_attendance === 'subordinates' || can_delete_attendance === 'subordinates') ? 'subordinates' : 'none'
+            ),
             active: active !== undefined ? active : true
+        });
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'CREATE',
+            entity: 'Role',
+            entity_id: role.id,
+            description: `Created role: ${role.display_name} (${role.name})`,
+            new_values: { name: role.name, display_name: role.display_name, hierarchy_level: role.hierarchy_level },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
         });
 
         res.status(201).json({
@@ -151,22 +180,29 @@ exports.update = async (req, res) => {
             can_approve_timeoff,
             can_manage_users,
             can_view_users,
+            can_view_change_history,
             can_manage_leave_types,
+            can_manage_holidays,
             can_view_reports,
             can_manage_active_onduty,
             can_manage_schedule,
             can_view_activities,
             can_access_webapp,
+            can_view_dashboard,
             can_manage_roles,
             can_manage_service_accounts,
+            can_manage_modules,
             can_manage_email_settings,
             can_manage_onboarding,
+            can_manage_manual_attendance,
             can_view_birthdays,
             can_view_anniversaries,
             can_manage_system_settings,
             can_access_attendance_portal,
             can_view_attendance_report,
             can_manage_attendance,
+            can_edit_attendance,
+            can_delete_attendance,
             active
         } = req.body;
 
@@ -224,23 +260,44 @@ exports.update = async (req, res) => {
             can_approve_timeoff: can_approve_timeoff !== undefined ? can_approve_timeoff : role.can_approve_timeoff,
             can_manage_users: can_manage_users !== undefined ? can_manage_users : role.can_manage_users,
             can_view_users: can_view_users !== undefined ? can_view_users : role.can_view_users,
+            can_view_change_history: can_view_change_history !== undefined ? can_view_change_history : role.can_view_change_history,
             can_manage_leave_types: can_manage_leave_types !== undefined ? can_manage_leave_types : role.can_manage_leave_types,
+            can_manage_holidays: can_manage_holidays !== undefined ? can_manage_holidays : role.can_manage_holidays,
             can_view_reports: can_view_reports !== undefined ? can_view_reports : role.can_view_reports,
             can_manage_active_onduty: can_manage_active_onduty !== undefined ? can_manage_active_onduty : role.can_manage_active_onduty,
             can_manage_schedule: can_manage_schedule !== undefined ? can_manage_schedule : role.can_manage_schedule,
             can_view_activities: can_view_activities !== undefined ? can_view_activities : role.can_view_activities,
             can_access_webapp: can_access_webapp !== undefined ? can_access_webapp : role.can_access_webapp,
+            can_view_dashboard: can_view_dashboard !== undefined ? can_view_dashboard : role.can_view_dashboard,
             can_manage_roles: can_manage_roles !== undefined ? can_manage_roles : role.can_manage_roles,
             can_manage_service_accounts: can_manage_service_accounts !== undefined ? can_manage_service_accounts : role.can_manage_service_accounts,
+            can_manage_modules: can_manage_modules !== undefined ? can_manage_modules : role.can_manage_modules,
             can_manage_email_settings: can_manage_email_settings !== undefined ? can_manage_email_settings : role.can_manage_email_settings,
             can_manage_onboarding: (role.name === 'manager' || role.name === 'employee' || name === 'manager' || name === 'employee') ? false : (can_manage_onboarding !== undefined ? can_manage_onboarding : role.can_manage_onboarding),
+            can_manage_manual_attendance: can_manage_manual_attendance !== undefined ? can_manage_manual_attendance : role.can_manage_manual_attendance,
             can_view_birthdays: can_view_birthdays !== undefined ? can_view_birthdays : role.can_view_birthdays,
             can_view_anniversaries: can_view_anniversaries !== undefined ? can_view_anniversaries : role.can_view_anniversaries,
             can_manage_system_settings: can_manage_system_settings !== undefined ? can_manage_system_settings : role.can_manage_system_settings,
             can_access_attendance_portal: can_access_attendance_portal !== undefined ? can_access_attendance_portal : role.can_access_attendance_portal,
             can_view_attendance_report: can_view_attendance_report !== undefined ? can_view_attendance_report : role.can_view_attendance_report,
-            can_manage_attendance: can_manage_attendance !== undefined ? can_manage_attendance : role.can_manage_attendance,
+            can_edit_attendance: can_edit_attendance !== undefined ? can_edit_attendance : role.can_edit_attendance,
+            can_delete_attendance: can_delete_attendance !== undefined ? can_delete_attendance : role.can_delete_attendance,
+            can_manage_attendance: (
+                (can_edit_attendance === 'all' || can_delete_attendance === 'all' || (!can_edit_attendance && !can_delete_attendance && role.can_manage_attendance === 'all')) ? 'all' :
+                (can_edit_attendance === 'subordinates' || can_delete_attendance === 'subordinates' || (!can_edit_attendance && !can_delete_attendance && role.can_manage_attendance === 'subordinates')) ? 'subordinates' : 'none'
+            ),
             active: active !== undefined ? active : role.active
+        });
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'Role',
+            entity_id: role.id,
+            description: `Updated role: ${role.display_name} (${role.name})`,
+            new_values: { name: role.name, display_name: role.display_name, hierarchy_level: role.hierarchy_level },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
         });
 
         res.json({
@@ -278,6 +335,16 @@ exports.delete = async (req, res) => {
 
         await role.destroy();
 
+        await logActivity({
+            admin_id: req.userId,
+            action: 'DELETE',
+            entity: 'Role',
+            entity_id: id,
+            description: `Deleted role: ${role.display_name} (${role.name})`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
         res.json({
             message: "Role deleted successfully"
         });
@@ -310,6 +377,16 @@ exports.updateHierarchy = async (req, res) => {
                 }
             })
         );
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'Role',
+            description: `Reordered role hierarchy levels (${roles.length} roles)`,
+            new_values: { reordered_roles: roles },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
 
         res.json({
             message: "Hierarchy updated successfully"

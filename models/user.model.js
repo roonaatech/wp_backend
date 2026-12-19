@@ -93,6 +93,29 @@ module.exports = (sequelize, Sequelize) => {
             type: Sequelize.STRING(255),
             allowNull: true,
             comment: 'Path to the face capture used for face registration (kept separate from the profile photo)'
+        },
+        is_temporary_password: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Whether the current password is a temporary generated password'
+        },
+        work_mode: {
+            type: Sequelize.ENUM('Office', 'Regular', 'Work from home', 'Hybrid'),
+            allowNull: false,
+            defaultValue: 'Office',
+            comment: 'Work mode: Office, Work from home (remote), or Hybrid'
+        },
+        hybrid_office_days: {
+            type: Sequelize.JSON,
+            allowNull: true,
+            comment: 'JSON array of days in week (e.g. ["Monday","Wednesday"]) employee attends office when work_mode is Hybrid'
+        },
+        employment_type: {
+            type: Sequelize.STRING(20),
+            allowNull: false,
+            defaultValue: 'Full-time',
+            comment: 'Employment type: Full-time or Part-time'
         }
     }, {
         tableName: 'users',

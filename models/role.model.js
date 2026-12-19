@@ -54,6 +54,12 @@ module.exports = (sequelize, Sequelize) => {
             defaultValue: 'none',
             comment: 'View only access to users - none=no access, subordinates=only subordinates, all=everyone'
         },
+        can_view_change_history: {
+            type: Sequelize.ENUM('none', 'subordinates', 'all'),
+            allowNull: false,
+            defaultValue: 'none',
+            comment: 'View staff change history - none=no access, subordinates=only subordinates, all=everyone'
+        },
         can_view_reports: {
             type: Sequelize.ENUM('none', 'subordinates', 'all'),
             allowNull: false,
@@ -84,11 +90,23 @@ module.exports = (sequelize, Sequelize) => {
             allowNull: false,
             defaultValue: false
         },
+        can_manage_holidays: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Can view and manage company holidays'
+        },
         can_access_webapp: {
             type: Sequelize.BOOLEAN,
             allowNull: false,
             defaultValue: false,
             comment: 'Can access the web application dashboard'
+        },
+        can_view_dashboard: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Allows users with this role to view dashboard items (metrics, charts, approvals, activity). If false, a blank dashboard is shown.'
         },
         can_manage_roles: {
             type: Sequelize.BOOLEAN,
@@ -102,6 +120,12 @@ module.exports = (sequelize, Sequelize) => {
             defaultValue: false,
             comment: 'Can manage service accounts'
         },
+        can_manage_modules: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Can view and configure system modules'
+        },
         can_manage_email_settings: {
             type: Sequelize.BOOLEAN,
             allowNull: false,
@@ -113,6 +137,12 @@ module.exports = (sequelize, Sequelize) => {
             allowNull: false,
             defaultValue: false,
             comment: 'Can manage onboarding processes'
+        },
+        can_manage_manual_attendance: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Can add manual attendance for employees working from home or missed check-in/out'
         },
         can_view_birthdays: {
             type: Sequelize.BOOLEAN,
@@ -137,6 +167,11 @@ module.exports = (sequelize, Sequelize) => {
             allowNull: false,
             defaultValue: false
         },
+        can_register_face_id: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false
+        },
         can_view_attendance_report: {
             type: Sequelize.ENUM('none', 'subordinates', 'all'),
             allowNull: false,
@@ -146,6 +181,18 @@ module.exports = (sequelize, Sequelize) => {
             type: Sequelize.ENUM('none', 'subordinates', 'all'),
             allowNull: false,
             defaultValue: 'none'
+        },
+        can_edit_attendance: {
+            type: Sequelize.ENUM('none', 'subordinates', 'all'),
+            allowNull: false,
+            defaultValue: 'none',
+            comment: 'none=no access, subordinates=only subordinates, all=everyone'
+        },
+        can_delete_attendance: {
+            type: Sequelize.ENUM('none', 'subordinates', 'all'),
+            allowNull: false,
+            defaultValue: 'none',
+            comment: 'none=no access, subordinates=only subordinates, all=everyone'
         },
         active: {
             type: Sequelize.BOOLEAN,

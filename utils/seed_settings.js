@@ -12,6 +12,8 @@ async function seedSettings() {
         console.warn('Could not resolve default birthday digest roles; leaving blank (falls back to the birthday permission).');
     }
 
+
+
     const settings = [
         {
             key: 'max_time_off_hours',
@@ -22,6 +24,26 @@ async function seedSettings() {
             validation_rules: '{"min": 0.5, "max": 24, "step": 0.5, "required": true}',
             is_public: false,
             display_order: 1
+        },
+        {
+            key: 'time_off_past_days_allowed',
+            value: '0',
+            description: 'Number of past working days users can select when applying for time-off (0 = only today and future; Sundays and holidays excluded)',
+            category: 'time_off',
+            data_type: 'number',
+            validation_rules: '{"min": 0, "max": 365, "step": 1, "required": true}',
+            is_public: true,
+            display_order: 2
+        },
+        {
+            key: 'allowed_time_off_per_month',
+            value: '2',
+            description: 'Allowed time-off hours per month credited towards daily attendance compliance for salary processing',
+            category: 'time_off',
+            data_type: 'number',
+            validation_rules: '{"min": 0, "max": 100, "step": 0.5, "required": true}',
+            is_public: true,
+            display_order: 3
         },
         {
             key: 'application_timezone',
@@ -57,7 +79,7 @@ async function seedSettings() {
             key: 'session_timeout',
             value: '168',
             description: 'Session timeout duration (in hours) before users are logged out',
-            category: 'general',
+            category: 'session',
             data_type: 'number',
             validation_rules: '{"min": 24, "max": 8760, "step": 1, "required": true}',
             is_public: false,
@@ -67,7 +89,7 @@ async function seedSettings() {
             key: 'inactivity_timeout',
             value: '5',
             description: 'Idle inactivity duration (in minutes) before showing the session logout warning popup',
-            category: 'general',
+            category: 'session',
             data_type: 'number',
             validation_rules: '{"min": 3, "max": 1440, "step": 1, "required": true}',
             is_public: false,
@@ -77,7 +99,7 @@ async function seedSettings() {
             key: 'inactivity_warning_duration',
             value: '60',
             description: 'Countdown duration (in seconds) to show the logout warning popup before signing out',
-            category: 'general',
+            category: 'session',
             data_type: 'number',
             validation_rules: '{"min": 10, "max": 300, "step": 1, "required": true}',
             is_public: false,
@@ -86,12 +108,22 @@ async function seedSettings() {
         {
             key: 'leave_past_days_allowed',
             value: '0',
-            description: 'Number of past days users can select when applying for leave (0 = only today and future)',
+            description: 'Number of past working days users can select when applying for leave (0 = only today and future; Sundays and holidays excluded)',
             category: 'leave',
             data_type: 'number',
             validation_rules: '{"min": 0, "max": 365, "step": 1, "required": true}',
             is_public: false,
             display_order: 20
+        },
+        {
+            key: 'allowed_leave_per_month',
+            value: '1',
+            description: 'Allowed paid leave days per month for salary processing and compliance calculation',
+            category: 'leave',
+            data_type: 'number',
+            validation_rules: '{"min": 0, "max": 31, "step": 0.5, "required": true}',
+            is_public: true,
+            display_order: 21
         },
         {
             key: 'enable_pending_request_reminders',
@@ -202,6 +234,57 @@ async function seedSettings() {
             validation_rules: null,
             is_public: false,
             display_order: 38
+        },
+
+        {
+            key: 'attendance_compliance_hours',
+            value: '9',
+            description: 'Minimum required hours (attendance + time-off + on-duty) an employee must complete per day for full-time attendance compliance',
+            category: 'attendance',
+            data_type: 'number',
+            validation_rules: '{"min": 1, "max": 24, "step": 0.5, "required": true}',
+            is_public: true,
+            display_order: 1
+        },
+        {
+            key: 'attendance_compliance_hours_part_time',
+            value: '4.5',
+            description: 'Minimum required hours (attendance + time-off + on-duty) an employee must complete per day for part-time attendance compliance',
+            category: 'attendance',
+            data_type: 'number',
+            validation_rules: '{"min": 0.5, "max": 24, "step": 0.5, "required": true}',
+            is_public: true,
+            display_order: 2
+        },
+        {
+            key: 'office_start_time',
+            value: '09:30',
+            description: 'Default office start time for manual attendance regularization and compliance calculation',
+            category: 'attendance',
+            data_type: 'string',
+            validation_rules: null,
+            is_public: true,
+            display_order: 2
+        },
+        {
+            key: 'office_end_time',
+            value: '18:30',
+            description: 'Default office end time for manual attendance regularization and compliance calculation',
+            category: 'attendance',
+            data_type: 'string',
+            validation_rules: null,
+            is_public: true,
+            display_order: 3
+        },
+        {
+            key: 'module_attendance_enabled',
+            value: 'true',
+            description: 'Master switch to enable or disable the Attendance module across the platform (backend, web and mobile app)',
+            category: 'modules',
+            data_type: 'boolean',
+            validation_rules: '{"required": true}',
+            is_public: true,
+            display_order: 1
         }
     ];
 

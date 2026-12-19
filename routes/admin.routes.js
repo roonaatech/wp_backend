@@ -57,7 +57,7 @@ module.exports = function (app) {
      *       401:
      *         description: Unauthorized - Invalid or missing token
      */
-    app.get("/api/admin/dashboard/stats", [verifyToken, authJwt.canAccessWebApp], controller.getDashboardStats);
+    app.get("/api/admin/dashboard/stats", [verifyToken, authJwt.canAccessWebApp, authJwt.canViewDashboard], controller.getDashboardStats);
 
     /**
      * @swagger
@@ -94,7 +94,7 @@ module.exports = function (app) {
      *       401:
      *         description: Unauthorized - Invalid or missing token
      */
-    app.get("/api/admin/dashboard/daily-trend", [verifyToken, authJwt.canAccessWebApp], controller.getDailyTrendData);
+    app.get("/api/admin/dashboard/daily-trend", [verifyToken, authJwt.canAccessWebApp, authJwt.canViewDashboard], controller.getDailyTrendData);
 
     /**
      * @swagger
@@ -477,6 +477,27 @@ module.exports = function (app) {
 
     /**
      * @swagger
+     * /api/admin/users/{id}/change-history:
+     *   get:
+     *     summary: Get change and audit history for a staff member
+     *     description: Retrieve all recorded profile edits, org changes, leave allocations, and who made the changes
+     *     tags: [Users]
+     *     security:
+     *       - ApiKeyAuth: []
+     *     parameters:
+     *       - in: path
+     *         name: id
+     *         required: true
+     *         schema:
+     *           type: integer
+     *     responses:
+     *       200:
+     *         description: Staff change history retrieved successfully
+     */
+    app.get("/api/admin/users/:id/change-history", [verifyToken, authJwt.canViewChangeHistory], controller.getStaffChangeHistory);
+
+    /**
+     * @swagger
      * /api/admin/users/{id}/reset-password:
      *   post:
      *     summary: Reset user password (Admin only)
@@ -658,4 +679,9 @@ module.exports = function (app) {
      *         description: Unauthorized
      */
     app.get("/api/admin/reports/monthly-summary", [verifyToken, authJwt.canViewReports], controller.getMonthlySummary);
+
+    // Single-Device Security & Proxy Attendance Routes
+    app.get("/api/admin/device-violations", [verifyToken, authJwt.canViewReports], controller.getDeviceViolations);
+    app.put("/api/admin/device-violations/:id", [verifyToken, authJwt.canManageUsers], controller.updateDeviceViolationStatus);
+    app.post("/api/admin/reset-employee-device/:staffId", [verifyToken, authJwt.canManageUsers], controller.resetEmployeeDevice);
 };

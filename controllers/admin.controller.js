@@ -10,6 +10,11 @@ const Setting = db.settings;
 const emailService = require("../utils/email.service");
 const birthdayUtil = require("../utils/birthday.util");
 const anniversaryUtil = require("../utils/anniversary.util");
+const deviceSecurity = require("../services/device_security.service");
+const { normalizeWorkMode } = require("../utils/workmode.util");
+const { normalizeEmploymentType } = require("../utils/employmentType.util");
+const { getActiveHolidaysSetForYear, getActiveHolidaysMap, toDateString } = require("../utils/holiday.helper");
+const { isAttendanceModuleEnabled } = require("../middleware/moduleGuard");
 
 // Helper to get application timezone
 const getAppTimezone = async () => {
@@ -76,7 +81,8 @@ const formatDateInTimezone = (dateObj, tz) => {
         const parts = formatter.formatToParts(new Date(dateObj));
         const p = {};
         parts.forEach(part => { p[part.type] = part.value; });
-        return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+        const safeHour = String(parseInt(p.hour, 10) % 24).padStart(2, '0');
+        return `${p.year}-${p.month}-${p.day} ${safeHour}:${p.minute}:${p.second}`;
     } catch (e) {
         return String(dateObj);
     }
@@ -112,7 +118,7 @@ exports.getIncompleteProfiles = async (req, res) => {
 };
 
 exports.createUser = async (req, res) => {
-    const { firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender } = req.body;
+    const { firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender, work_mode, hybrid_office_days, employment_type } = req.body;
 
     // Validate input
     if (!firstname || !lastname || !email || !password || !role || !gender || !approving_manager_id) {
@@ -168,6 +174,27 @@ exports.createUser = async (req, res) => {
             });
         }
 
+        // Parse work mode and hybrid days
+        const selectedWorkMode = normalizeWorkMode(work_mode);
+        const selectedEmploymentType = normalizeEmploymentType(employment_type);
+        let validHybridDays = null;
+        if (selectedWorkMode === 'Hybrid') {
+            const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+            let rawDays = hybrid_office_days;
+            if (typeof rawDays === 'string') {
+                try {
+                    rawDays = JSON.parse(rawDays);
+                } catch {
+                    rawDays = rawDays.split(',').map(s => s.trim());
+                }
+            }
+            if (Array.isArray(rawDays)) {
+                validHybridDays = rawDays.filter(d => allowedDays.includes(d));
+            } else {
+                validHybridDays = [];
+            }
+        }
+
         // Hash password
         const hashedPassword = bcrypt.hashSync(password, 8);
 
@@ -181,6 +208,9 @@ exports.createUser = async (req, res) => {
             role: roleInt,
             approving_manager_id: approving_manager_id ? parseInt(approving_manager_id) : null,
             gender: gender,
+            work_mode: selectedWorkMode,
+            hybrid_office_days: validHybridDays,
+            employment_type: selectedEmploymentType,
             active: 1
         });
 
@@ -220,6 +250,8 @@ exports.createUser = async (req, res) => {
                 userid: newUser.userid,
                 approving_manager_id: newUser.approving_manager_id,
                 gender: newUser.gender,
+                work_mode: newUser.work_mode,
+                hybrid_office_days: newUser.hybrid_office_days,
                 active: newUser.active
             }
         });
@@ -232,7 +264,7 @@ exports.createUser = async (req, res) => {
 
 exports.updateUser = async (req, res) => {
     const { id } = req.params;
-    const { firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender } = req.body;
+    const { firstname, lastname, email, secondary_email, password, role, approving_manager_id, gender, work_mode, hybrid_office_days, employment_type } = req.body;
 
     const isDeactivating = req.body.active === 0 || req.body.active === false || req.body.active === '0';
 
@@ -347,6 +379,136 @@ exports.updateUser = async (req, res) => {
             active: req.body.active !== undefined ? req.body.active : targetUser.active
         };
 
+        if (work_mode !== undefined) {
+            const selectedWorkMode = normalizeWorkMode(work_mode);
+            updateData.work_mode = selectedWorkMode;
+
+            if (selectedWorkMode === 'Hybrid') {
+                const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+                let rawDays = hybrid_office_days !== undefined ? hybrid_office_days : targetUser.hybrid_office_days;
+                if (typeof rawDays === 'string') {
+                    try {
+                        rawDays = JSON.parse(rawDays);
+                    } catch {
+                        rawDays = rawDays.split(',').map(s => s.trim());
+                    }
+                }
+                if (Array.isArray(rawDays)) {
+                    updateData.hybrid_office_days = rawDays.filter(d => allowedDays.includes(d));
+                } else {
+                    updateData.hybrid_office_days = [];
+                }
+            } else {
+                updateData.hybrid_office_days = null;
+            }
+        } else if (hybrid_office_days !== undefined && targetUser.work_mode === 'Hybrid') {
+            const allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+            let rawDays = hybrid_office_days;
+            if (typeof rawDays === 'string') {
+                try {
+                    rawDays = JSON.parse(rawDays);
+                } catch {
+                    rawDays = rawDays.split(',').map(s => s.trim());
+                }
+            }
+            if (Array.isArray(rawDays)) {
+                updateData.hybrid_office_days = rawDays.filter(d => allowedDays.includes(d));
+            }
+        }
+
+        if (employment_type !== undefined) {
+            const selectedEmpType = normalizeEmploymentType(employment_type);
+            updateData.employment_type = selectedEmpType;
+            if (targetUser.employment_type !== selectedEmpType) {
+                changedFields.push(`Employment type changed from "${targetUser.employment_type || 'Full-time'}" to "${selectedEmpType}"`);
+                oldValues.employment_type = targetUser.employment_type || 'Full-time';
+                newValues.employment_type = selectedEmpType;
+            }
+        }
+
+        // Capture old vs new diff before updating
+        const changedFields = [];
+        const oldValues = {};
+        const newValues = {};
+
+        // 1. Role
+        if (updateData.role && Number(updateData.role) !== Number(targetUser.role)) {
+            const oldRoleObj = targetUserRole || (targetUser.role ? await Role.findByPk(targetUser.role) : null);
+            const newRoleObj = newRole || (updateData.role ? await Role.findByPk(updateData.role) : null);
+            const oldRoleName = oldRoleObj ? (oldRoleObj.display_name || oldRoleObj.name) : `Role #${targetUser.role}`;
+            const newRoleName = newRoleObj ? (newRoleObj.display_name || newRoleObj.name) : `Role #${updateData.role}`;
+            changedFields.push(`Role changed from "${oldRoleName}" to "${newRoleName}"`);
+            oldValues.role = oldRoleName;
+            newValues.role = newRoleName;
+        }
+
+        // 2. Reporting Manager
+        if (updateData.approving_manager_id && Number(updateData.approving_manager_id) !== Number(targetUser.approving_manager_id)) {
+            const oldMgr = targetUser.approving_manager_id ? await TblStaff.findByPk(targetUser.approving_manager_id) : null;
+            const newMgr = updateData.approving_manager_id ? await TblStaff.findByPk(updateData.approving_manager_id) : null;
+            const oldMgrName = oldMgr ? `${oldMgr.firstname} ${oldMgr.lastname}` : 'None';
+            const newMgrName = newMgr ? `${newMgr.firstname} ${newMgr.lastname}` : 'None';
+            changedFields.push(`Reporting manager changed from "${oldMgrName}" to "${newMgrName}"`);
+            oldValues.approving_manager = oldMgrName;
+            newValues.approving_manager = newMgrName;
+        }
+
+        // 3. Work Mode & Hybrid Days
+        if (updateData.work_mode && updateData.work_mode !== targetUser.work_mode) {
+            changedFields.push(`Work mode changed from "${targetUser.work_mode || 'Office'}" to "${updateData.work_mode}"`);
+            oldValues.work_mode = targetUser.work_mode || 'Office';
+            newValues.work_mode = updateData.work_mode;
+        }
+        if (updateData.work_mode === 'Hybrid') {
+            const oldDaysStr = Array.isArray(targetUser.hybrid_office_days) ? targetUser.hybrid_office_days.join(', ') : (targetUser.hybrid_office_days || 'None');
+            const newDaysStr = Array.isArray(updateData.hybrid_office_days) ? updateData.hybrid_office_days.join(', ') : (updateData.hybrid_office_days || 'None');
+            if (oldDaysStr !== newDaysStr) {
+                changedFields.push(`Hybrid office days changed from [${oldDaysStr}] to [${newDaysStr}]`);
+                oldValues.hybrid_office_days = oldDaysStr;
+                newValues.hybrid_office_days = newDaysStr;
+            }
+        }
+
+        // 4. Status (Active / Inactive)
+        if (updateData.active !== undefined && Number(updateData.active) !== Number(targetUser.active)) {
+            const oldStatus = Number(targetUser.active) === 1 ? 'Active' : 'Inactive';
+            const newStatus = Number(updateData.active) === 1 ? 'Active' : 'Inactive';
+            changedFields.push(`Account status changed from "${oldStatus}" to "${newStatus}"`);
+            oldValues.active = oldStatus;
+            newValues.active = newStatus;
+        }
+
+        // 5. Profile fields
+        if (updateData.firstname && updateData.firstname !== targetUser.firstname) {
+            changedFields.push(`First name changed from "${targetUser.firstname}" to "${updateData.firstname}"`);
+            oldValues.firstname = targetUser.firstname;
+            newValues.firstname = updateData.firstname;
+        }
+        if (updateData.lastname && updateData.lastname !== targetUser.lastname) {
+            changedFields.push(`Last name changed from "${targetUser.lastname}" to "${updateData.lastname}"`);
+            oldValues.lastname = targetUser.lastname;
+            newValues.lastname = updateData.lastname;
+        }
+        if (updateData.email && updateData.email !== targetUser.email) {
+            changedFields.push(`Email changed from "${targetUser.email}" to "${updateData.email}"`);
+            oldValues.email = targetUser.email;
+            newValues.email = updateData.email;
+        }
+        if (updateData.secondary_email !== undefined && updateData.secondary_email !== targetUser.secondary_email) {
+            changedFields.push(`Secondary email updated`);
+            oldValues.secondary_email = targetUser.secondary_email;
+            newValues.secondary_email = updateData.secondary_email;
+        }
+        if (updateData.gender && updateData.gender !== targetUser.gender) {
+            changedFields.push(`Gender changed from "${targetUser.gender}" to "${updateData.gender}"`);
+            oldValues.gender = targetUser.gender;
+            newValues.gender = updateData.gender;
+        }
+        if (password) {
+            changedFields.push(`Password reset by administrator`);
+            newValues.password_changed = true;
+        }
+
         // Only update password if provided
         if (password) {
             updateData.password = bcrypt.hashSync(password, 8);
@@ -355,6 +517,25 @@ exports.updateUser = async (req, res) => {
         // Update user
         const updatedUser = await targetUser.update(updateData);
 
+        // If the user's onboarding was pending HR approval and role is now assigned, complete onboarding status
+        if (updateData.role && updateData.approving_manager_id) {
+            try {
+                const EmployeeProfile = db.employee_profiles;
+                const profile = await EmployeeProfile.findOne({ where: { staff_id: targetUser.staffid } });
+                if (profile && (profile.onboarding_status === 'Pending_HR_Approval' || profile.onboarding_status === 'Pending_Candidate')) {
+                    if (profile.consent_given) {
+                        await profile.update({ onboarding_status: 'Completed' });
+                    }
+                }
+            } catch (profErr) {
+                console.error('Error updating profile onboarding status in updateUser:', profErr);
+            }
+        }
+
+        const logDesc = changedFields.length > 0 
+            ? `Updated staff profile for ${updatedUser.firstname} ${updatedUser.lastname}: ${changedFields.join('; ')}`
+            : `Updated user account for ${updatedUser.firstname} ${updatedUser.lastname}`;
+
         // Log activity
         await logActivity({
             admin_id: req.userId,
@@ -362,7 +543,9 @@ exports.updateUser = async (req, res) => {
             entity: 'User',
             entity_id: updatedUser.staffid,
             affected_user_id: updatedUser.staffid,
-            description: `Updated user account for ${updatedUser.firstname} ${updatedUser.lastname}`,
+            description: logDesc,
+            old_values: Object.keys(oldValues).length > 0 ? oldValues : null,
+            new_values: Object.keys(newValues).length > 0 ? newValues : null,
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
@@ -379,6 +562,8 @@ exports.updateUser = async (req, res) => {
                 userid: updatedUser.userid,
                 approving_manager_id: updatedUser.approving_manager_id,
                 gender: updatedUser.gender,
+                work_mode: updatedUser.work_mode,
+                hybrid_office_days: updatedUser.hybrid_office_days,
                 active: updatedUser.active
             }
         });
@@ -456,6 +641,7 @@ exports.resetUserPassword = async (req, res) => {
         // Update the password and reset last_login to null to force first-time flow
         await user.update({
             password: hashedPassword,
+            is_temporary_password: true,
             last_login: null
         });
 
@@ -565,6 +751,9 @@ exports.getAllUsers = async (req, res) => {
         const role = req.query.role || ''; // Comma-separated role ids
         const userType = req.query.userType || ''; // 'workpulse' or 'external'
         const manager = req.query.manager || ''; // Selected manager id
+        const workMode = req.query.work_mode || req.query.workMode || '';
+        const employmentTypeFilter = req.query.employment_type || req.query.employmentType || '';
+        const genderFilter = req.query.gender || '';
 
         // Build where clause using AND conditions
         const andConditions = [];
@@ -628,6 +817,57 @@ exports.getAllUsers = async (req, res) => {
                 andConditions.push({
                     approving_manager_id: { [Op.in]: managerIds }
                 });
+            }
+        }
+
+        // Work Mode constraint
+        if (workMode) {
+            const modes = workMode.split(',').map(m => m.trim()).filter(Boolean);
+            if (modes.length > 0) {
+                const modeConditions = [];
+                modes.forEach(m => {
+                    if (m.toLowerCase() === 'office') {
+                        modeConditions.push({ work_mode: 'Office' });
+                        modeConditions.push({ work_mode: 'Regular' });
+                        modeConditions.push({ work_mode: null });
+                    } else if (m.toLowerCase() === 'work from home' || m.toLowerCase() === 'wfh') {
+                        modeConditions.push({ work_mode: 'Work from home' });
+                    } else if (m.toLowerCase() === 'hybrid') {
+                        modeConditions.push({ work_mode: 'Hybrid' });
+                    } else {
+                        modeConditions.push({ work_mode: m });
+                    }
+                });
+                andConditions.push({
+                    [Op.or]: modeConditions
+                });
+            }
+        }
+
+        // Employment Type constraint
+        if (employmentTypeFilter) {
+            const types = employmentTypeFilter.split(',').map(t => normalizeEmploymentType(t.trim())).filter(Boolean);
+            if (types.length > 0) {
+                andConditions.push({ employment_type: { [Op.in]: types } });
+            }
+        }
+
+        // Gender constraint
+        if (genderFilter) {
+            const genders = genderFilter.split(',').map(g => g.trim()).filter(Boolean);
+            const hasUnspecified = genders.some(g => ['unspecified', 'not specified', 'null'].includes(g.toLowerCase()));
+            const specifiedGenders = genders.filter(g => !['unspecified', 'not specified', 'null'].includes(g.toLowerCase()));
+
+            const genderConditions = [];
+            if (specifiedGenders.length > 0) {
+                genderConditions.push({ gender: { [Op.in]: specifiedGenders } });
+            }
+            if (hasUnspecified) {
+                genderConditions.push({ gender: null });
+                genderConditions.push({ gender: '' });
+            }
+            if (genderConditions.length > 0) {
+                andConditions.push({ [Op.or]: genderConditions });
             }
         }
 
@@ -701,8 +941,13 @@ exports.getAllUsers = async (req, res) => {
 
         const queryOptions = {
             where: whereClause,
-            attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'admin', 'gender', 'last_login'],
-            include: [{ model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'date_of_birth'] }],
+            attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'admin', 'gender', 'last_login', 'face_image_path', 'face_registered_at', 'work_mode', 'hybrid_office_days', 'employment_type'],
+            include: [
+                { model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'date_of_birth'] },
+                { model: db.employee_documents, as: 'documents', required: false, where: { document_type: 'photo' }, attributes: ['id', 'file_path', 'document_type'] }
+            ],
+            distinct: true,
+            subQuery: false,
             order: [['firstname', 'ASC'], ['lastname', 'ASC']]
         };
 
@@ -712,6 +957,18 @@ exports.getAllUsers = async (req, res) => {
         }
 
         const { count, rows } = await TblStaff.findAndCountAll(queryOptions);
+
+        // Fallback to Passport Size Photograph document if profile_info.image_path is not uploaded
+        rows.forEach(user => {
+            if ((!user.profile_info || !user.profile_info.image_path) && user.documents && user.documents.length > 0) {
+                const photoPath = user.documents[0].file_path;
+                if (!user.profile_info) {
+                    user.setDataValue('profile_info', { image_path: photoPath });
+                } else {
+                    user.profile_info.image_path = photoPath;
+                }
+            }
+        });
 
         res.send({
             totalItems: count,
@@ -785,6 +1042,9 @@ exports.sendBirthdayWishes = async (req, res) => {
         }
 
         const sent = results.filter(r => r.outcome === 'sent');
+        const inactive = results.filter(r => r.outcome === 'inactive');
+        const skipped = results.filter(r => r.outcome === 'already_sent');
+        const noEmail = results.filter(r => r.outcome === 'no_email');
         const failed = results.filter(r => r.outcome === 'failed');
 
         for (const r of sent) {
@@ -800,10 +1060,11 @@ exports.sendBirthdayWishes = async (req, res) => {
         }
 
         res.status(failed.length > 0 && sent.length === 0 ? 502 : 200).send({
-            message: `${sent.length} birthday wish(es) sent.`,
+            message: `${sent.length} birthday wish(es) sent.${inactive.length > 0 ? ` ${inactive.length} skipped because employee is inactive.` : ''}`,
             sent: sent.length,
-            skipped: results.filter(r => r.outcome === 'already_sent').length,
-            no_email: results.filter(r => r.outcome === 'no_email').length,
+            inactive: inactive.length,
+            skipped: skipped.length,
+            no_email: noEmail.length,
             failed: failed.length,
             results
         });
@@ -872,6 +1133,9 @@ exports.sendAnniversaryWishes = async (req, res) => {
         }
 
         const sent = results.filter(r => r.outcome === 'sent');
+        const inactive = results.filter(r => r.outcome === 'inactive');
+        const skipped = results.filter(r => r.outcome === 'already_sent');
+        const noEmail = results.filter(r => r.outcome === 'no_email');
         const failed = results.filter(r => r.outcome === 'failed');
 
         for (const r of sent) {
@@ -887,10 +1151,11 @@ exports.sendAnniversaryWishes = async (req, res) => {
         }
 
         res.status(failed.length > 0 && sent.length === 0 ? 502 : 200).send({
-            message: `${sent.length} work anniversary wish(es) sent.`,
+            message: `${sent.length} work anniversary wish(es) sent.${inactive.length > 0 ? ` ${inactive.length} skipped because employee is inactive.` : ''}`,
             sent: sent.length,
-            skipped: results.filter(r => r.outcome === 'already_sent').length,
-            no_email: results.filter(r => r.outcome === 'no_email').length,
+            inactive: inactive.length,
+            skipped: skipped.length,
+            no_email: noEmail.length,
             failed: failed.length,
             results
         });
@@ -1159,6 +1424,18 @@ exports.approveAttendance = async (req, res) => {
         );
 
         if (num === 1) {
+            await logActivity({
+                admin_id: req.userId,
+                action: status === 'Approved' ? 'APPROVE' : 'REJECT',
+                entity: 'Approval',
+                entity_id: id,
+                affected_user_id: approval.staff_id || null,
+                description: `${status} attendance request (Approval ID: ${id})${rejection_reason ? ': ' + rejection_reason : ''}`,
+                old_values: { status: approval.status },
+                new_values: { status, rejection_reason: rejection_reason || null },
+                ip_address: getClientIp(req),
+                user_agent: getUserAgent(req)
+            });
             res.send({ message: "Approval status was updated successfully." });
         } else {
             res.status(400).send({ message: `Cannot update Approval with id=${id}.` });
@@ -1526,6 +1803,7 @@ exports.getMonthlySummary = async (req, res) => {
     console.log('API Hit: getMonthlySummary', req.query);
     try {
         const { Op } = require("sequelize");
+        const AttendanceLog = db.attendance_logs;
         const LeaveRequest = db.leave_requests;
         const OnDutyLog = db.on_duty_logs;
         const TimeOffRequest = db.time_off_requests;
@@ -1544,7 +1822,7 @@ exports.getMonthlySummary = async (req, res) => {
         const lastDay = new Date(y, m, 0).getDate();
         const endDate = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-        // UTC bounds for on-duty timestamp columns
+        // UTC bounds for timestamp columns
         const [sUTC] = getUTCBounds(startDate, reportTz);
         const [, eUTC] = getUTCBounds(endDate, reportTz);
 
@@ -1567,6 +1845,21 @@ exports.getMonthlySummary = async (req, res) => {
             return res.send({ summary: [] });
         }
 
+        const attendanceEnabled = await isAttendanceModuleEnabled();
+
+        // --- Fetch Attendance Logs in date range ---
+        const attendanceLogs = attendanceEnabled ? await AttendanceLog.findAll({
+            where: {
+                ...staffFilter,
+                [Op.or]: [
+                    { date: { [Op.between]: [startDate, endDate] } },
+                    { check_in_time: { [Op.between]: [sUTC, eUTC] } }
+                ]
+            },
+            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email', 'employment_type'] }],
+            order: [['date', 'ASC'], ['check_in_time', 'ASC']]
+        }) : [];
+
         // --- Fetch Leave Requests in date range ---
         const leaves = await LeaveRequest.findAll({
             where: {
@@ -1574,7 +1867,7 @@ exports.getMonthlySummary = async (req, res) => {
                 start_date: { [Op.lte]: endDate },
                 end_date: { [Op.gte]: startDate }
             },
-            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email'] }]
+            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email', 'employment_type'] }]
         });
 
         // --- Fetch Time-Off Requests in date range ---
@@ -1583,7 +1876,7 @@ exports.getMonthlySummary = async (req, res) => {
                 ...staffFilter,
                 date: { [Op.between]: [startDate, endDate] }
             },
-            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email'] }]
+            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email', 'employment_type'] }]
         });
 
         // --- Fetch On-Duty Logs in date range ---
@@ -1592,7 +1885,7 @@ exports.getMonthlySummary = async (req, res) => {
                 ...staffFilter,
                 start_time: { [Op.between]: [sUTC, eUTC] }
             },
-            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email'] }]
+            include: [{ model: Staff, as: 'user', attributes: ['staffid', 'firstname', 'lastname', 'email', 'employment_type'] }]
         });
 
         // --- Aggregate per employee ---
@@ -1601,18 +1894,97 @@ exports.getMonthlySummary = async (req, res) => {
 
         const ensureStaff = (staffId, userData) => {
             if (!staffMap[staffId]) {
+                const empType = userData?.employment_type || 'Full-time';
                 staffMap[staffId] = {
                     staff_id: staffId,
                     firstname: userData?.firstname || 'Unknown',
                     lastname: userData?.lastname || '',
                     email: userData?.email || '',
+                    employment_type: empType,
+                    datecreated: userData?.datecreated || null,
+                    present_days: 0,
+                    work_minutes: 0,
                     leave_days: 0,
                     timeoff_minutes: 0,
                     onduty_minutes: 0,
+                    attendance_dates: new Set(),
+                    attendance_records: [],
+                    leave_days_list: [],
+                    timeoff_records: [],
+                    onduty_records: [],
                     records: []
                 };
             }
         };
+
+        // Populate active staff within scope so all employees are represented
+        let baseStaffWhere = { active: 1 };
+        if (!canViewAll && canViewSubs) {
+            baseStaffWhere.approving_manager_id = req.userId;
+        }
+        const activeStaffList = await Staff.findAll({
+            where: baseStaffWhere,
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'datecreated', 'employment_type']
+        });
+        activeStaffList.forEach(st => ensureStaff(st.staffid, st));
+
+        // Process Attendance Logs
+        attendanceLogs.forEach(log => {
+            if (!log.check_in_time) return;
+            const sid = log.staff_id;
+            ensureStaff(sid, log.user);
+
+            const dStr = log.date || getDateInTimezone(log.check_in_time, reportTz);
+            staffMap[sid].attendance_dates.add(dStr);
+
+            let diffMins = 0;
+            let durationStr = 'Active / In Progress';
+            let durHours = 'Active';
+            let t1 = '';
+            let t2 = '';
+
+            const f1 = formatDateInTimezone(log.check_in_time, reportTz);
+            t1 = f1 ? f1.split(' ')[1].substring(0, 5) : '';
+
+            if (log.check_in_time && log.check_out_time) {
+                const diffMs = new Date(log.check_out_time).getTime() - new Date(log.check_in_time).getTime();
+                if (diffMs > 0) {
+                    diffMins = Math.floor(diffMs / 60000);
+                    staffMap[sid].work_minutes += diffMins;
+                    const h = Math.floor(diffMins / 60);
+                    const min = diffMins % 60;
+                    durHours = h > 0 && min > 0 ? `${h}h ${min}m` : (h > 0 ? `${h}h` : (min > 0 ? `${min}m` : '< 1m'));
+                    
+                    const f2 = formatDateInTimezone(log.check_out_time, reportTz);
+                    t2 = f2 ? f2.split(' ')[1].substring(0, 5) : '';
+                    durationStr = t1 && t2 ? `${t1} to ${t2} (${durHours})` : durHours;
+                }
+            } else if (log.check_in_time) {
+                durationStr = t1 ? `${t1} (Active)` : 'Active';
+            }
+
+            let detailStr = log.phone_model || 'Attendance Log';
+            if (log.ip_address && log.ip_address !== '127.0.0.1' && !log.ip_address.startsWith('::ffff:127.')) {
+                detailStr += ` (${log.ip_address})`;
+            }
+
+            staffMap[sid].attendance_records.push({
+                id: log.id,
+                date: dStr,
+                check_in_time: log.check_in_time,
+                check_out_time: log.check_out_time,
+                check_in_time_str: t1,
+                check_out_time_str: t2 || (log.check_in_time ? 'Active' : '—'),
+                duration: durationStr,
+                formatted_duration: durHours,
+                work_minutes: diffMins,
+                phone_model: log.phone_model || 'Web / Kiosk',
+                ip_address: log.ip_address || 'N/A',
+                latitude: log.latitude,
+                longitude: log.longitude,
+                status: log.check_out_time ? 'Completed' : 'Active'
+            });
+        });
 
         // Calculate leave days (clamped to month boundaries) - Only Approved
         leaves.forEach(leave => {
@@ -1640,6 +2012,15 @@ exports.getMonthlySummary = async (req, res) => {
                 while (current <= endLimit) {
                     if (current.getDay() !== 0) { // Not Sunday
                         actualDays++;
+                        const yyyy = current.getFullYear();
+                        const mm = String(current.getMonth() + 1).padStart(2, '0');
+                        const dd = String(current.getDate()).padStart(2, '0');
+                        staffMap[sid].leave_days_list.push({
+                            date: `${yyyy}-${mm}-${dd}`,
+                            days: leave.is_half_day ? 0.5 : 1.0,
+                            leave_type: leave.leave_type || 'Leave',
+                            reason: leave.reason || 'N/A'
+                        });
                     }
                     current.setDate(current.getDate() + 1);
                 }
@@ -1681,6 +2062,13 @@ exports.getMonthlySummary = async (req, res) => {
                     const mins = (eh * 60 + em) - (sh * 60 + sm);
                     if (mins > 0) {
                         staffMap[sid].timeoff_minutes += mins;
+                        staffMap[sid].timeoff_records.push({
+                            date: to.date,
+                            minutes: mins,
+                            start_time: to.start_time,
+                            end_time: to.end_time,
+                            reason: to.reason || 'N/A'
+                        });
                         const formatMins = (m) => {
                             const h = Math.floor(m / 60); const min = m % 60;
                             if (h > 0 && min > 0) return `${h}h ${min}m`;
@@ -1718,13 +2106,22 @@ exports.getMonthlySummary = async (req, res) => {
                     const mins = Math.floor(diffMs / 60000);
                     if (mins > 0) {
                         staffMap[sid].onduty_minutes += mins;
+                        const dStr = getDateInTimezone(od.start_time, reportTz);
+                        staffMap[sid].onduty_records.push({
+                            date: dStr,
+                            minutes: mins,
+                            start_time: od.start_time,
+                            end_time: od.end_time,
+                            client_name: od.client_name,
+                            location: od.location,
+                            end_location: od.end_location
+                        });
                         const formatMins = (m) => {
                             const h = Math.floor(m / 60); const min = m % 60;
                             if (h > 0 && min > 0) return `${h}h ${min}m`;
                             if (h > 0) return `${h}h`;
                             return `${min}m`;
                         };
-                        const dStr = getDateInTimezone(od.start_time, reportTz);
                         let timeStr = "";
                         try {
                            const d1 = new Date(od.start_time);
@@ -1755,19 +2152,319 @@ exports.getMonthlySummary = async (req, res) => {
             }
         });
 
+        const { getAttendanceConfig } = require('../utils/attendanceConfig');
+        const { calculateMonthlyCompliance, getWeekday } = require('../utils/salaryCompliance.util');
+        const { getActiveHolidaysMap } = require('../utils/holiday.helper');
+        const attConfig = await getAttendanceConfig();
+
+        // Fetch active company holidays in date range
+        const holidaysMap = await getActiveHolidaysMap(startDate, endDate);
+        const holidaysList = [];
+        holidaysMap.forEach((name, date) => {
+            holidaysList.push({
+                holiday_date: date,
+                holiday_name: name
+            });
+        });
+
+        // Determine date range for absence calculation (working days till current date)
+        const todayStr = getDateInTimezone(new Date(), reportTz);
+        const isPastOrCurrent = startDate <= todayStr;
+        const effectiveCutoff = endDate < todayStr ? endDate : todayStr;
+
+        // Generate working dates in range [startDate, effectiveCutoff] (excluding Sundays and Company Holidays)
+        const workingDatesTillToday = [];
+        const sundaysTillToday = [];
+        if (attendanceEnabled && isPastOrCurrent) {
+            const startParts = startDate.split('-').map(Number);
+            const endParts = effectiveCutoff.split('-').map(Number);
+            const startD = new Date(startParts[0], startParts[1] - 1, startParts[2]);
+            const endD = new Date(endParts[0], endParts[1] - 1, endParts[2]);
+
+            for (let curr = new Date(startD); curr <= endD; curr.setDate(curr.getDate() + 1)) {
+                const yyyy = curr.getFullYear();
+                const mm = String(curr.getMonth() + 1).padStart(2, '0');
+                const dd = String(curr.getDate()).padStart(2, '0');
+                const dStr = `${yyyy}-${mm}-${dd}`;
+
+                if (curr.getDay() === 0) { // Sunday (standard weekly off)
+                    sundaysTillToday.push({
+                        date: dStr,
+                        weekday: 'Sun'
+                    });
+                    continue;
+                }
+
+                if (holidaysMap.has(dStr)) continue; // Skip Company Holiday
+
+                workingDatesTillToday.push({
+                    date: dStr,
+                    weekday: getWeekday(dStr)
+                });
+            }
+        }
+
         // Convert to array and format hours
-        const summary = Object.values(staffMap).map(s => ({
-            staff_id: s.staff_id,
-            firstname: s.firstname,
-            lastname: s.lastname,
-            email: s.email,
-            leave_days: s.leave_days,
-            timeoff_hours: parseFloat((s.timeoff_minutes / 60).toFixed(1)),
-            timeoff_minutes: s.timeoff_minutes,
-            onduty_hours: parseFloat((s.onduty_minutes / 60).toFixed(1)),
-            onduty_minutes: s.onduty_minutes,
-            records: s.records || []
-        }));
+        const summary = Object.values(staffMap).map(s => {
+            const presentDays = s.attendance_dates ? s.attendance_dates.size : 0;
+            
+            // Sort individual attendance records chronologically
+            s.attendance_records.sort((a, b) => {
+                const da = a.date || '';
+                const db = b.date || '';
+                if (da !== db) return da.localeCompare(db);
+                const ta = a.check_in_time ? new Date(a.check_in_time).getTime() : 0;
+                const tb = b.check_in_time ? new Date(b.check_in_time).getTime() : 0;
+                return ta - tb;
+            });
+
+            // Calculate Salary Compliance (Compliant Days) and Day-by-Day Breakdown
+            const empType = s.employment_type || 'Full-time';
+            const empTargetHours = empType === 'Part-time'
+                ? (attConfig.complianceHoursPartTime || 4.5)
+                : (attConfig.complianceHoursFullTime || attConfig.complianceHours || 9);
+
+            let compliance = {
+                compliant_days: 0,
+                non_compliant_days: 0,
+                employment_type: empType,
+                compliance_hours: empTargetHours,
+                quota_summary: {
+                    allowed_leave_days: attConfig.allowedLeavePerMonth,
+                    allowed_timeoff_minutes: attConfig.allowedTimeOffPerMonth * 60,
+                    credited_leave_days: s.leave_days,
+                    used_leave_days: s.leave_days,
+                    credited_timeoff_minutes: s.timeoff_minutes,
+                    used_timeoff_minutes: s.timeoff_minutes
+                },
+                daily_breakdown: []
+            };
+
+            if (attendanceEnabled) {
+                compliance = calculateMonthlyCompliance({
+                    attendanceRecords: s.attendance_records,
+                    leaveDays: s.leave_days_list,
+                    timeoffRecords: s.timeoff_records,
+                    ondutyRecords: s.onduty_records,
+                    employment_type: empType
+                }, {
+                    complianceHours: empTargetHours,
+                    complianceHoursFullTime: attConfig.complianceHoursFullTime || attConfig.complianceHours || 9,
+                    complianceHoursPartTime: attConfig.complianceHoursPartTime || 4.5,
+                    employmentType: empType,
+                    allowedLeavePerMonth: attConfig.allowedLeavePerMonth,
+                    allowedTimeOffPerMonth: attConfig.allowedTimeOffPerMonth,
+                    holidays: holidaysList,
+                    month: m,
+                    year: y
+                });
+            }
+
+            // Calculate Absent Days till current date (only if attendance module is enabled)
+            const joinDateStr = s.datecreated ? getDateInTimezone(s.datecreated, reportTz) : null;
+            const absentDatesList = [];
+            let totalAbsentDays = 0;
+
+            if (attendanceEnabled) {
+                workingDatesTillToday.forEach(wd => {
+                    const dStr = wd.date;
+                    // If employee joined after this date, skip
+                    if (joinDateStr && dStr < joinDateStr) {
+                        return;
+                    }
+
+                    const isPresent = s.attendance_dates && s.attendance_dates.has(dStr);
+                    const isOnDuty = (s.onduty_records || []).some(od => od.date === dStr);
+                    const isTimeOff = (s.timeoff_records || []).some(to => to.date === dStr);
+                    const leaveEntries = (s.leave_days_list || []).filter(lv => lv.date === dStr);
+                    const leaveDays = leaveEntries.reduce((sum, lv) => sum + (lv.days || 1), 0);
+
+                    if (isPresent || isOnDuty) {
+                        return;
+                    }
+                    if (leaveDays >= 1.0) {
+                        return;
+                    }
+                    if (leaveDays > 0) {
+                        const unexcused = Math.max(0, 1.0 - leaveDays);
+                        if (unexcused > 0) {
+                            totalAbsentDays += unexcused;
+                            absentDatesList.push({
+                                date: dStr,
+                                weekday: wd.weekday,
+                                days: unexcused,
+                                detail: `Half-day absence (${leaveDays}d leave, no attendance logged)`
+                            });
+                        }
+                        return;
+                    }
+                    if (isTimeOff) {
+                        return;
+                    }
+
+                    // Full-day unexcused absence
+                    totalAbsentDays += 1.0;
+                    absentDatesList.push({
+                        date: dStr,
+                        weekday: wd.weekday,
+                        days: 1.0,
+                        detail: 'Absent (No check-in or approved leave logged)'
+                    });
+                });
+
+                totalAbsentDays = Math.round(totalAbsentDays * 10) / 10;
+            }
+
+            // Build records list for the employee with a single grouped Attendance row at the top
+            const recordsList = [...s.records];
+
+            // Add active company holidays to records list
+            holidaysList.forEach(h => {
+                recordsList.push({
+                    type: 'Holiday',
+                    date: h.holiday_date,
+                    duration: '1 day',
+                    detail: h.holiday_name
+                });
+            });
+
+            // Add absent days and Sundays to daily_breakdown (Tab 1: Salary Consideration Breakdown)
+            if (attendanceEnabled) {
+                absentDatesList.forEach(ab => {
+                    compliance.daily_breakdown.push({
+                        date: ab.date,
+                        weekday: ab.weekday,
+                        type: 'Absent',
+                        attendance_minutes: 0,
+                        onduty_minutes: 0,
+                        timeoff_requested_minutes: 0,
+                        timeoff_credited_minutes: 0,
+                        timeoff_excess_minutes: 0,
+                        effective_work_minutes: 0,
+                        leave_days: 0,
+                        leave_credited: 0,
+                        leave_excess: 0,
+                        is_compliant: false,
+                        compliant_day_value: 0.0,
+                        status_label: 'Non-Compliant',
+                        remarks: ab.detail
+                    });
+                });
+
+                // Add Sundays to daily_breakdown (Weekly Off - Compliant)
+                const existingDates = new Set(compliance.daily_breakdown.map(d => d.date));
+                let sundaysCompliantDays = 0;
+                sundaysTillToday.forEach(sun => {
+                    const dStr = sun.date;
+                    if (joinDateStr && dStr < joinDateStr) {
+                        return;
+                    }
+                    if (!existingDates.has(dStr)) {
+                        compliance.daily_breakdown.push({
+                            date: dStr,
+                            weekday: sun.weekday,
+                            type: 'Sunday',
+                            attendance_minutes: 0,
+                            onduty_minutes: 0,
+                            timeoff_requested_minutes: 0,
+                            timeoff_credited_minutes: 0,
+                            timeoff_excess_minutes: 0,
+                            effective_work_minutes: 0,
+                            leave_days: 0,
+                            leave_credited: 0,
+                            leave_excess: 0,
+                            is_compliant: true,
+                            compliant_day_value: 1.0,
+                            status_label: 'Compliant',
+                            remarks: 'Sunday (Weekly Off - Compliant)'
+                        });
+                        existingDates.add(dStr);
+                        sundaysCompliantDays += 1.0;
+                    } else {
+                        // If Sunday already had an entry (e.g. employee clocked in or requested leave/timeoff)
+                        const existingEntry = compliance.daily_breakdown.find(d => d.date === dStr);
+                        if (existingEntry && !existingEntry.is_compliant) {
+                            const prevVal = existingEntry.compliant_day_value || 0.0;
+                            existingEntry.is_compliant = true;
+                            existingEntry.compliant_day_value = 1.0;
+                            existingEntry.status_label = 'Compliant';
+                            existingEntry.remarks = existingEntry.remarks
+                                ? `${existingEntry.remarks} • Sunday Weekly Off (Compliant)`
+                                : 'Sunday (Weekly Off - Compliant)';
+                            sundaysCompliantDays += (1.0 - prevVal);
+                            compliance.non_compliant_days = Math.max(0, compliance.non_compliant_days - (1.0 - prevVal));
+                        }
+                    }
+                });
+
+                compliance.compliant_days = Math.round((compliance.compliant_days + sundaysCompliantDays) * 10) / 10;
+                compliance.daily_breakdown.sort((a, b) => a.date.localeCompare(b.date));
+            }
+
+            if (s.attendance_records.length > 0) {
+                const attDates = Array.from(s.attendance_dates).sort();
+                const minDate = attDates[0];
+                const maxDate = attDates[attDates.length - 1];
+                const dateRangeStr = minDate === maxDate ? minDate : `${minDate} to ${maxDate}`;
+                
+                const h = Math.floor(s.work_minutes / 60);
+                const m = s.work_minutes % 60;
+                const totalWorkDuration = h > 0 && m > 0 ? `${h}h ${m}m` : (h > 0 ? `${h}h` : (m > 0 ? `${m}m` : (s.attendance_records.length > 0 ? '< 1m' : '0h')));
+
+                recordsList.unshift({
+                    type: 'Attendance',
+                    is_grouped: true,
+                    date: dateRangeStr,
+                    start_date: minDate,
+                    end_date: maxDate,
+                    present_days: presentDays,
+                    duration: totalWorkDuration,
+                    work_minutes: s.work_minutes,
+                    detail: `${s.attendance_records.length} session(s) logged`,
+                    sessions: s.attendance_records
+                });
+            }
+
+            // Sort non-attendance records chronologically while keeping grouped Attendance at the top
+            recordsList.sort((a, b) => {
+                if (a.type === 'Attendance') return -1;
+                if (b.type === 'Attendance') return 1;
+                const da = a.date || a.start_date || '';
+                const db = b.date || b.start_date || '';
+                if (da !== db) return da.localeCompare(db);
+                const ta = a.start_time ? new Date(a.start_time).getTime() : 0;
+                const tb = b.start_time ? new Date(b.start_time).getTime() : 0;
+                return ta - tb;
+            });
+
+            return {
+                staff_id: s.staff_id,
+                firstname: s.firstname,
+                lastname: s.lastname,
+                email: s.email,
+                employment_type: empType,
+                target_compliance_hours: empTargetHours,
+                present_days: attendanceEnabled ? presentDays : 0,
+                absent_days: attendanceEnabled ? totalAbsentDays : 0,
+                absent_dates: attendanceEnabled ? absentDatesList : [],
+                work_hours: attendanceEnabled ? parseFloat((s.work_minutes / 60).toFixed(1)) : 0,
+                work_minutes: attendanceEnabled ? s.work_minutes : 0,
+                leave_days: s.leave_days,
+                timeoff_hours: parseFloat((s.timeoff_minutes / 60).toFixed(1)),
+                timeoff_minutes: s.timeoff_minutes,
+                onduty_hours: parseFloat((s.onduty_minutes / 60).toFixed(1)),
+                onduty_minutes: s.onduty_minutes,
+                holidays_count: holidaysList.length,
+                holidays: holidaysList,
+                sundays_count: sundaysTillToday.filter(sun => !joinDateStr || sun.date >= joinDateStr).length,
+                compliant_days: attendanceEnabled ? compliance.compliant_days : 0,
+                non_compliant_days: attendanceEnabled ? Math.round((compliance.non_compliant_days + totalAbsentDays) * 10) / 10 : 0,
+                quota_summary: compliance.quota_summary,
+                daily_breakdown: compliance.daily_breakdown,
+                attendance_records: attendanceEnabled ? s.attendance_records : [],
+                records: recordsList
+            };
+        });
 
         // Sort by name
         summary.sort((a, b) => `${a.firstname} ${a.lastname}`.localeCompare(`${b.firstname} ${b.lastname}`));
@@ -1776,6 +2473,18 @@ exports.getMonthlySummary = async (req, res) => {
             month: m,
             year: y,
             period: `${startDate} to ${endDate}`,
+            evaluated_till: effectiveCutoff,
+            today: todayStr,
+            attendance_enabled: attendanceEnabled,
+            compliance_hours: attendanceEnabled ? attConfig.complianceHours : null,
+            compliance_hours_full_time: attendanceEnabled ? (attConfig.complianceHoursFullTime || attConfig.complianceHours) : null,
+            compliance_hours_part_time: attendanceEnabled ? attConfig.complianceHoursPartTime : null,
+            allowed_leave_per_month: attConfig.allowedLeavePerMonth,
+            allowed_time_off_per_month: attConfig.allowedTimeOffPerMonth,
+            office_start_time: attConfig.startTime,
+            office_end_time: attConfig.endTime,
+            holidays: holidaysList,
+            holidays_count: holidaysList.length,
             summary
         });
 
@@ -1789,6 +2498,7 @@ exports.getMonthlySummary = async (req, res) => {
 
 exports.getDashboardStats = async (req, res) => {
     const { Op } = require("sequelize");
+    const AttendanceLog = db.attendance_logs;
     const OnDutyLog = db.on_duty_logs;
     const LeaveRequest = db.leave_requests;
     const TimeOffRequest = db.time_off_requests;
@@ -1827,11 +2537,11 @@ exports.getDashboardStats = async (req, res) => {
 
         // Build staff filter for non-admin users
         let staffFilter = {};
-        let staffFilterWithReportees = {};
         if (!canViewAllReports) {
             staffFilter = { staff_id: { [Op.in]: reporteeIds } };
-            staffFilterWithReportees = { approving_manager_id: req.userId };
         }
+
+        const attendanceEnabled = await isAttendanceModuleEnabled();
 
         const results = await Promise.all([
             // Total users (for admin: all users, for manager: their reportees)
@@ -1853,30 +2563,38 @@ exports.getDashboardStats = async (req, res) => {
                     ...(canViewAllReports ? {} : { approving_manager_id: req.userId })
                 }
             }),
-            // Present today (distinct staff with check_in on on-duty logs)
-            OnDutyLog.findAll({
-                attributes: [
-                    [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
-                ],
-                where: {
-                    start_time: { [Op.gte]: today },
-                    end_time: { [Op.ne]: null },
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
-                },
-                raw: true
-            }).then(result => result[0]?.distinct_staff || 0),
-            // Present yesterday (distinct staff with check_in on on-duty logs)
-            OnDutyLog.findAll({
-                attributes: [
-                    [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
-                ],
-                where: {
-                    start_time: { [Op.gte]: yesterday, [Op.lt]: today },
-                    end_time: { [Op.ne]: null },
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
-                },
-                raw: true
-            }).then(result => result[0]?.distinct_staff || 0),
+            // Distinct staff attendance from AttendanceLog today
+            attendanceEnabled
+                ? AttendanceLog.findAll({
+                    attributes: [
+                        [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
+                    ],
+                    where: {
+                        [Op.or]: [
+                            { date: todayDateOnly },
+                            { check_in_time: { [Op.gte]: today } }
+                        ],
+                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    },
+                    raw: true
+                }).then(result => parseInt(result[0]?.distinct_staff) || 0)
+                : Promise.resolve(0),
+            // Distinct staff attendance from AttendanceLog yesterday
+            attendanceEnabled
+                ? AttendanceLog.findAll({
+                    attributes: [
+                        [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
+                    ],
+                    where: {
+                        [Op.or]: [
+                            { date: yesterdayDateOnly },
+                            { check_in_time: { [Op.gte]: yesterday, [Op.lt]: today } }
+                        ],
+                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    },
+                    raw: true
+                }).then(result => parseInt(result[0]?.distinct_staff) || 0)
+                : Promise.resolve(0),
             // On duty count
             OnDutyLog.count({
                 where: {
@@ -1955,28 +2673,42 @@ exports.getDashboardStats = async (req, res) => {
                     status: 'Rejected',
                     ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
                 }
-            })
+            }),
+            // Active attendance sessions currently clocked in without check-out
+            attendanceEnabled
+                ? AttendanceLog.count({
+                    where: {
+                        [Op.or]: [
+                            { date: todayDateOnly },
+                            { check_in_time: { [Op.gte]: today } }
+                        ],
+                        check_out_time: null,
+                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    }
+                })
+                : Promise.resolve(0),
+            // Completed attendance sessions today
+            attendanceEnabled
+                ? AttendanceLog.count({
+                    where: {
+                        [Op.or]: [
+                            { date: todayDateOnly },
+                            { check_in_time: { [Op.gte]: today } }
+                        ],
+                        check_out_time: { [Op.ne]: null },
+                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    }
+                })
+                : Promise.resolve(0)
         ]);
 
-        const [totalUsers, newUsersToday, newUsersYesterday, presentToday, presentYesterday, onDuty, pendingLeaves, approvedLeaves, rejectedLeaves, pendingOnDuty, approvedOnDuty, rejectedOnDuty, activeOnDuty, pendingTimeOff, approvedTimeOff, rejectedTimeOff] = results;
-
-        // Calculate new users trend
-        let usersTrend = 0;
-        if (newUsersYesterday > 0) {
-            usersTrend = Math.round(((newUsersToday - newUsersYesterday) / newUsersYesterday) * 100);
-        } else if (newUsersToday > 0) {
-            usersTrend = 100; // If yesterday was 0 and today is > 0, it's a 100% increase
-        }
-
-        // Calculate attendance trend percentage
-        let presentTrend = 0;
-        if (presentYesterday > 0) {
-            presentTrend = Math.round(((presentToday - presentYesterday) / presentYesterday) * 100);
-        } else if (presentToday > 0) {
-            presentTrend = 100; // If yesterday was 0 and today is > 0, it's a 100% increase
-        }
-
-        console.log('Dashboard Stats:', {
+        const [
+            totalUsers,
+            newUsersToday,
+            newUsersYesterday,
+            presentToday,
+            presentYesterday,
+            onDuty,
             pendingLeaves,
             approvedLeaves,
             rejectedLeaves,
@@ -1986,13 +2718,267 @@ exports.getDashboardStats = async (req, res) => {
             activeOnDuty,
             pendingTimeOff,
             approvedTimeOff,
-            rejectedTimeOff
+            rejectedTimeOff,
+            activeSessions,
+            completedSessions
+        ] = results;
+
+        // Calculate new users trend
+        let usersTrend = 0;
+        if (newUsersYesterday > 0) {
+            usersTrend = Math.round(((newUsersToday - newUsersYesterday) / newUsersYesterday) * 100);
+        } else if (newUsersToday > 0) {
+            usersTrend = 100;
+        }
+
+        // Calculate attendance trend percentage
+        let presentTrend = 0;
+        if (presentYesterday > 0) {
+            presentTrend = Math.round(((presentToday - presentYesterday) / presentYesterday) * 100);
+        } else if (presentToday > 0) {
+            presentTrend = 100;
+        }
+
+        // Fetch detailed workforce distributions for HR and Leadership
+        const userStaffFilter = canViewAllReports ? {} : { staffid: { [Op.in]: reporteeIds } };
+        const staffList = await TblStaff.findAll({
+            where: userStaffFilter,
+            attributes: ['staffid', 'role', 'active', 'gender', 'work_mode', 'datecreated'],
+            raw: true
         });
 
+        const allRoles = await Role.findAll({ attributes: ['id', 'name', 'display_name'], raw: true });
+        const roleMap = {};
+        allRoles.forEach(r => { roleMap[r.id] = r.display_name || r.name; });
+
+        // Onboarding Pipeline and employee profile metrics
+        const profileFilter = canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } };
+        let employeeProfiles = [];
+        try {
+            employeeProfiles = await db.employee_profiles.findAll({
+                where: profileFilter,
+                attributes: ['staff_id', 'onboarding_status', 'date_of_joining', 'date_of_birth', 'age'],
+                raw: true
+            });
+        } catch (e) {
+            console.error('Error fetching employee profiles for workforce stats:', e.message);
+        }
+
+        const profileMap = {};
+        employeeProfiles.forEach(p => {
+            if (p.staff_id) profileMap[p.staff_id] = p;
+        });
+
+        const onboardingPipeline = {
+            Completed: 0,
+            Pending_Candidate: 0,
+            Pending_HR_Approval: 0,
+            Total: employeeProfiles.length
+        };
+        employeeProfiles.forEach(p => {
+            const s = p.onboarding_status || 'Completed';
+            onboardingPipeline[s] = (onboardingPipeline[s] || 0) + 1;
+        });
+
+        let activeStaff = 0;
+        let inactiveStaff = 0;
+        const workModes = { Office: 0, 'Work from home': 0, Hybrid: 0 };
+        const genderDist = { Male: 0, Female: 0, Other: 0, Unassigned: 0 };
+        const roleDistMap = {};
+
+        const now = new Date();
+        let totalTenureYears = 0;
+        let activeTenureCount = 0;
+        const tenureBuckets = { '< 1 Year': 0, '1 - 3 Years': 0, '3 - 5 Years': 0, '5+ Years': 0 };
+
+        let totalAge = 0;
+        let ageCount = 0;
+        const ageBuckets = { '< 25 Yrs': 0, '25 - 34 Yrs': 0, '35 - 49 Yrs': 0, '50+ Yrs': 0 };
+
+        staffList.forEach(u => {
+            if (u.active === 1) {
+                activeStaff++;
+
+                // Calculate Tenure & Experience
+                const prof = profileMap[u.staffid];
+                let joinDate = prof && prof.date_of_joining ? new Date(prof.date_of_joining) : new Date(u.datecreated);
+                if (isNaN(joinDate.getTime())) joinDate = new Date(u.datecreated);
+
+                if (!isNaN(joinDate.getTime())) {
+                    const diffYears = Math.max(0, (now - joinDate) / (1000 * 60 * 60 * 24 * 365.25));
+                    totalTenureYears += diffYears;
+                    activeTenureCount++;
+                    if (diffYears < 1) tenureBuckets['< 1 Year']++;
+                    else if (diffYears < 3) tenureBuckets['1 - 3 Years']++;
+                    else if (diffYears < 5) tenureBuckets['3 - 5 Years']++;
+                    else tenureBuckets['5+ Years']++;
+                }
+
+                // Calculate Age Demographics
+                let age = null;
+                if (prof && prof.age) {
+                    age = parseInt(prof.age, 10);
+                } else if (prof && prof.date_of_birth) {
+                    const dob = new Date(prof.date_of_birth);
+                    if (!isNaN(dob.getTime())) {
+                        age = Math.floor((now - dob) / (1000 * 60 * 60 * 24 * 365.25));
+                    }
+                }
+
+                if (age && !isNaN(age) && age >= 16 && age <= 85) {
+                    totalAge += age;
+                    ageCount++;
+                    if (age < 25) ageBuckets['< 25 Yrs']++;
+                    else if (age <= 34) ageBuckets['25 - 34 Yrs']++;
+                    else if (age <= 49) ageBuckets['35 - 49 Yrs']++;
+                    else ageBuckets['50+ Yrs']++;
+                }
+            } else {
+                inactiveStaff++;
+            }
+
+            const wm = u.work_mode || 'Office';
+            workModes[wm] = (workModes[wm] || 0) + 1;
+
+            if (u.gender === 'Male') genderDist.Male++;
+            else if (u.gender === 'Female') genderDist.Female++;
+            else if (u.gender === 'Transgender') genderDist.Other++;
+            else genderDist.Unassigned++;
+
+            const rName = roleMap[u.role] || (u.role ? `Role #${u.role}` : 'Unassigned');
+            roleDistMap[rName] = (roleDistMap[rName] || 0) + 1;
+        });
+
+        const tenureDistribution = {
+            averageYears: activeTenureCount > 0 ? parseFloat((totalTenureYears / activeTenureCount).toFixed(1)) : 0,
+            totalActive: activeTenureCount,
+            buckets: tenureBuckets
+        };
+
+        const ageDistribution = {
+            averageAge: ageCount > 0 ? Math.round(totalAge / ageCount) : 0,
+            recordedCount: ageCount,
+            buckets: ageBuckets
+        };
+
+        // Distinct staff attendance completed today (distinct staff with non-null check_out_time)
+        const completedStaffCount = attendanceEnabled
+            ? await AttendanceLog.findAll({
+                attributes: [
+                    [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
+                ],
+                where: {
+                    [Op.or]: [
+                        { date: todayDateOnly },
+                        { check_in_time: { [Op.gte]: today } }
+                    ],
+                    check_out_time: { [Op.ne]: null },
+                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                },
+                raw: true
+            }).then(res => parseInt(res[0]?.distinct_staff) || 0)
+            : 0;
+
+        // Distinct staff on approved leave today
+        const onLeaveStaffToday = await LeaveRequest.findAll({
+            attributes: [
+                [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
+            ],
+            where: {
+                status: 'Approved',
+                start_date: { [Op.lte]: todayDateOnly },
+                end_date: { [Op.gte]: todayDateOnly },
+                ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+            },
+            raw: true
+        }).then(res => parseInt(res[0]?.distinct_staff) || 0);
+
+        const totalAbsentsStaff = Math.max(0, activeStaff - presentToday - onLeaveStaffToday);
+        const inProgressStaff = Math.max(0, presentToday - completedStaffCount);
+
+        const presenceMetrics = {
+            totalActiveStaff: activeStaff,
+            attendanceCompleted: completedStaffCount,
+            attendanceCompletedPct: activeStaff > 0 ? Math.round((completedStaffCount / activeStaff) * 100) : 0,
+            inProgress: inProgressStaff,
+            inProgressPct: activeStaff > 0 ? Math.round((inProgressStaff / activeStaff) * 100) : 0,
+            presentTotal: presentToday,
+            presentTotalPct: activeStaff > 0 ? Math.round((presentToday / activeStaff) * 100) : 0,
+            leaves: onLeaveStaffToday,
+            leavesPct: activeStaff > 0 ? Math.round((onLeaveStaffToday / activeStaff) * 100) : 0,
+            totalAbsents: totalAbsentsStaff,
+            totalAbsentsPct: activeStaff > 0 ? Math.round((totalAbsentsStaff / activeStaff) * 100) : 0
+        };
+
+        // Leave type breakdown
+        const leaveTypeCounts = await LeaveRequest.findAll({
+            attributes: ['leave_type', [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']],
+            where: {
+                ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+            },
+            group: ['leave_type'],
+            raw: true
+        });
+
+        // Punch sources breakdown
+        const punchSourceCounts = attendanceEnabled
+            ? await AttendanceLog.findAll({
+                attributes: ['punch_source', [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']],
+                where: {
+                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                },
+                group: ['punch_source'],
+                raw: true
+            })
+            : [];
+
+        // Upcoming Holidays (active holidays from today onward)
+        const upcomingHolidays = await db.holidays.findAll({
+            where: {
+                status: 1,
+                holiday_date: { [Op.gte]: todayDateOnly }
+            },
+            order: [['holiday_date', 'ASC']],
+            limit: 4,
+            raw: true
+        });
+
+        // Recent punch activity feed (latest 6 records)
+        const recentLogs = attendanceEnabled
+            ? await AttendanceLog.findAll({
+                where: {
+                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                },
+                order: [['id', 'DESC']],
+                limit: 6,
+                raw: true
+            })
+            : [];
+        const recentStaffIds = [...new Set(recentLogs.map(l => l.staff_id))];
+        const recentStaff = await TblStaff.findAll({
+            where: { staffid: recentStaffIds },
+            attributes: ['staffid', 'firstname', 'lastname'],
+            raw: true
+        });
+        const nameMap = {};
+        recentStaff.forEach(s => { nameMap[s.staffid] = `${s.firstname} ${s.lastname}`.trim(); });
+        const recentActivity = recentLogs.map(l => ({
+            id: l.id,
+            staff_id: l.staff_id,
+            name: nameMap[l.staff_id] || `Staff #${l.staff_id}`,
+            date: l.date,
+            check_in_time: l.check_in_time,
+            check_out_time: l.check_out_time,
+            punch_source: l.punch_source,
+            phone_model: l.phone_model
+        }));
+
         res.send({
+            // Legacy / backward compatible fields
             totalUsers,
             usersTrend,
             presentToday,
+            presentYesterday,
             presentTrend,
             onDuty,
             pendingLeaves,
@@ -2004,7 +2990,40 @@ exports.getDashboardStats = async (req, res) => {
             activeOnDuty,
             pendingTimeOff,
             approvedTimeOff,
-            rejectedTimeOff
+            rejectedTimeOff,
+            pending_leave_requests: pendingLeaves,
+
+            // New enriched People Management & Workforce Metrics for HR & Leadership
+            workforce: {
+                totalHeadcount: totalUsers,
+                activeStaff,
+                inactiveStaff,
+                todayAttendance: presentToday,
+                attendanceRate: activeStaff > 0 ? Math.min(100, Math.round((presentToday / activeStaff) * 100)) : 0,
+                activeSessions,
+                completedSessions: completedStaffCount,
+                presenceMetrics,
+                workmodes: workModes,
+                workModes,
+                genderDistribution: genderDist,
+                tenureDistribution,
+                ageDistribution,
+                qrBadgeAdoption: {
+                    registered: activeStaff,
+                    pending: 0,
+                    rate: 100
+                },
+                onboardingPipeline,
+                roleDistribution: Object.entries(roleDistMap).map(([role, count]) => ({ role, count })),
+                punchSources: punchSourceCounts.map(p => ({ source: p.punch_source, count: parseInt(p.count) || 0 })),
+                leaveTypes: leaveTypeCounts.map(l => ({ type: l.leave_type, count: parseInt(l.count) || 0 })),
+                recentActivity,
+                upcomingHolidays: upcomingHolidays.map(h => ({
+                    date: h.holiday_date,
+                    name: h.holiday_name,
+                    status: h.status
+                }))
+            }
         });
     } catch (err) {
         res.status(500).send({
@@ -2015,6 +3034,7 @@ exports.getDashboardStats = async (req, res) => {
 
 exports.getDailyTrendData = async (req, res) => {
     const { Op } = require("sequelize");
+    const AttendanceLog = db.attendance_logs;
     const LeaveRequest = db.leave_requests;
     const OnDutyLog = db.on_duty_logs;
     const Staff = db.user;
@@ -2060,19 +3080,45 @@ exports.getDailyTrendData = async (req, res) => {
             dateEndStr = todayStr;
         }
 
-        // Generate Dates
-        let current = new Date(dateStartStr + 'T00:00:00');
-        const final = new Date(dateEndStr + 'T00:00:00');
+        // Fetch active holidays map within this range
+        const holidaysMap = await getActiveHolidaysMap(dateStartStr, dateEndStr);
+        const attendanceEnabled = await isAttendanceModuleEnabled();
+
+        // Generate Dates using noon UTC to avoid local timezone / DST boundary shifts
+        let current = new Date(dateStartStr + 'T12:00:00Z');
+        const final = new Date(dateEndStr + 'T12:00:00Z');
 
         while (current <= final) {
             const dateStrISO = current.toISOString().split('T')[0];
+            const [yearStr, monthStr, dayStr] = dateStrISO.split('-');
+            const displayDateStr = `${dayStr}/${monthStr}/${yearStr.slice(-2)}`;
             const [startOfDay, endOfDay] = getUTCBounds(dateStrISO, tz);
 
-            // Format for display (DD/MM/YY)
-            const d = String(current.getDate()).padStart(2, '0');
-            const m = String(current.getMonth() + 1).padStart(2, '0');
-            const y = String(current.getFullYear()).slice(-2);
-            const displayDateStr = `${d}/${m}/${y}`;
+            // Check if Sunday or company holiday
+            const isSunday = current.getUTCDay() === 0;
+            const isHoliday = holidaysMap.has(dateStrISO);
+            const holidayName = holidaysMap.get(dateStrISO) || null;
+
+            // Count distinct staff attendance check-ins on this day
+            const attendanceCount = attendanceEnabled
+                ? await AttendanceLog.findAll({
+                    attributes: [
+                        [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
+                    ],
+                    where: {
+                        date: dateStrISO,
+                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    },
+                    raw: true
+                }).then(result => parseInt(result[0]?.distinct_staff) || 0)
+                : 0;
+
+            // Ignore showing holidays and Sundays ONLY when 0 attendance is recorded.
+            // If anyone entered attendance on a holiday or Sunday, include it in the graph.
+            if ((isSunday || isHoliday) && attendanceCount === 0) {
+                current.setUTCDate(current.getUTCDate() + 1);
+                continue;
+            }
 
             // Count approved leaves on this day
             const approvedLeavesCount = await LeaveRequest.count({
@@ -2112,16 +3158,20 @@ exports.getDailyTrendData = async (req, res) => {
 
             trendData.push({
                 day: displayDateStr,
+                isoDate: dateStrISO,
+                attendance: attendanceCount,
                 leaves: approvedLeavesCount,
                 onDuty: approvedOnDutyCount,
                 timeOff: approvedTimeOffCount,
-                total: approvedLeavesCount + approvedOnDutyCount + approvedTimeOffCount
+                total: approvedLeavesCount + approvedOnDutyCount + approvedTimeOffCount,
+                isSunday,
+                isHoliday,
+                holidayName
             });
 
-            current.setDate(current.getDate() + 1);
+            current.setUTCDate(current.getUTCDate() + 1);
         }
 
-        console.log(`Daily trend data for ${days} days:`, trendData);
         res.send(trendData);
     } catch (error) {
         console.error('Error fetching daily trend data:', error);
@@ -2303,13 +3353,18 @@ exports.getCalendarEvents = async (req, res) => {
         // Process leave requests and create events for each day
         const events = [];
 
+        const holidaySet = await getActiveHolidaysSetForYear(year);
+
         leaveRequests.forEach(leave => {
             const startDate = new Date(leave.start_date);
             const endDate = new Date(leave.end_date);
 
-            // For each day in the leave period, create an event
+            // For each day in the leave period, create an event (skip Sundays and company holidays)
             for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
                 const dateStr = d.toISOString().split('T')[0];
+                if (d.getDay() === 0 || holidaySet.has(dateStr)) {
+                    continue;
+                }
                 const staffName = `${leave.user.firstname} ${leave.user.lastname}`;
 
                 events.push({
@@ -2326,6 +3381,32 @@ exports.getCalendarEvents = async (req, res) => {
                 });
             }
         });
+
+        // Add active company holidays for the month to calendar events
+        try {
+            const monthHolidays = await db.holidays.findAll({
+                where: {
+                    holiday_date: {
+                        [Op.between]: [firstDayStr, lastDayStr]
+                    },
+                    status: 1
+                },
+                raw: true
+            });
+
+            monthHolidays.forEach(h => {
+                events.push({
+                    date: toDateString(h.holiday_date),
+                    type: 'holiday',
+                    staff_name: 'Company Holiday',
+                    title: h.holiday_name,
+                    reason: h.description || 'Public / Company Holiday',
+                    status: 'Approved'
+                });
+            });
+        } catch (hErr) {
+            console.error("Error fetching holidays for calendar:", hErr);
+        }
 
         // Process on-duty logs
         onDutyLogs.forEach(onDuty => {
@@ -2529,7 +3610,7 @@ exports.getUserYearlyHistory = async (req, res) => {
         const requestor = await Staff.findByPk(requestorId);
         const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
         const isAdmin = userRole && userRole.can_manage_users === 'all';
-        const canViewAll = userRole && (userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
 
         console.log(`canViewAll: ${canViewAll}, isAdmin: ${isAdmin}, role:`, userRole ? userRole.toJSON() : null);
 
@@ -2647,6 +3728,18 @@ exports.getUserAttendanceHistory = async (req, res) => {
     const Role = db.roles;
 
     try {
+        const { isAttendanceModuleEnabled } = require('../middleware/moduleGuard');
+        if (!(await isAttendanceModuleEnabled())) {
+            const year = parseInt(req.query.year) || new Date().getFullYear();
+            return res.status(200).send({
+                year,
+                presentDays: [],
+                absentDays: [],
+                stats: { totalPresent: 0, totalAbsent: 0, totalWorkingDays: 0 },
+                moduleDisabled: true
+            });
+        }
+
         const calTz = await getAppTimezone();
         const year = parseInt(req.query.year) || new Date().getFullYear();
         const targetUserId = parseInt(req.params.id);
@@ -2656,7 +3749,7 @@ exports.getUserAttendanceHistory = async (req, res) => {
         const requestor = await Staff.findByPk(requestorId);
         const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
         const isAdmin = userRole && userRole.can_manage_users === 'all';
-        const canViewAll = userRole && (userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
 
         if (!canViewAll) {
             const targetUser = await Staff.findByPk(targetUserId);
@@ -2742,10 +3835,24 @@ exports.getUserAttendanceHistory = async (req, res) => {
             if (dateStr.startsWith(year.toString())) excusedSet.add(dateStr);
         });
 
+        // Holidays for the year so they are excused and can be ignored in duration chart
+        const { getActiveHolidaysMap } = require('../utils/holiday.helper');
+        const holidaysMap = await getActiveHolidaysMap(firstDayStr, lastDayStr);
+        const holidays = Array.from(holidaysMap.keys());
+        holidays.forEach(hDate => {
+            excusedSet.add(hDate);
+        });
+
         // Today (in app timezone) so the frontend does not flag future days as absent
         const todayStr = getDateInTimezone(new Date(), calTz);
 
-        res.send({ present, excused: Array.from(excusedSet), today: todayStr });
+        res.send({ 
+            present, 
+            excused: Array.from(excusedSet), 
+            holidays, 
+            holidaysMap: Object.fromEntries(holidaysMap), 
+            today: todayStr 
+        });
     } catch (error) {
         console.error('Error fetching attendance history:', error);
         res.status(500).send({ message: "Error fetching attendance history." });
@@ -2963,21 +4070,22 @@ exports.getAllServiceAccounts = async (req, res) => {
 };
 
 exports.createServiceAccount = async (req, res) => {
-    const { name, email, password, role_id } = req.body;
+    const { name, email, password, role_id, context_path } = req.body;
 
     if (!name || !email || !password || !role_id) {
         return res.status(400).send({
-            message: "All fields (name, email, password, role_id) are required."
+            message: "All fields (name, username, password, role_id) are required."
         });
     }
 
     try {
-        // Check if email already exists in users or service accounts to prevent duplication
-        const existingUser = await db.user.findOne({ where: { email: email } });
-        const existingSA = await db.service_accounts.findOne({ where: { email: email } });
+        const username = email.trim();
+        // Check if username/email already exists in users or service accounts to prevent duplication
+        const existingUser = await db.user.findOne({ where: { email: username } });
+        const existingSA = await db.service_accounts.findOne({ where: { email: username } });
         if (existingUser || existingSA) {
             return res.status(409).send({
-                message: "Email already exists in the system."
+                message: "Username / Email already exists in the system."
             });
         }
 
@@ -2987,13 +4095,23 @@ exports.createServiceAccount = async (req, res) => {
             return res.status(400).send({ message: "Invalid role specified." });
         }
 
+        // Format context_path if provided
+        let formattedContextPath = null;
+        if (typeof context_path === 'string' && context_path.trim()) {
+            formattedContextPath = context_path.trim();
+            if (!formattedContextPath.startsWith('/')) {
+                formattedContextPath = '/' + formattedContextPath;
+            }
+        }
+
         const hashed = bcrypt.hashSync(password, 8);
         const newSA = await db.service_accounts.create({
-            name,
-            email,
+            name: name.trim(),
+            email: username,
             password: hashed,
             role_id,
-            active: true
+            active: true,
+            context_path: formattedContextPath
         });
 
         // Log activity
@@ -3019,7 +4137,7 @@ exports.createServiceAccount = async (req, res) => {
 
 exports.updateServiceAccount = async (req, res) => {
     const { id } = req.params;
-    const { name, email, password, role_id, active } = req.body;
+    const { name, email, password, role_id, active, context_path } = req.body;
 
     try {
         const sa = await db.service_accounts.findByPk(id);
@@ -3027,19 +4145,20 @@ exports.updateServiceAccount = async (req, res) => {
             return res.status(404).send({ message: "Service account not found." });
         }
 
-        // If email changed, check uniqueness
-        if (email && email !== sa.email) {
-            const existingUser = await db.user.findOne({ where: { email: email } });
-            const existingSA = await db.service_accounts.findOne({ where: { email: email } });
+        // If username/email changed, check uniqueness
+        if (email && email.trim() !== sa.email) {
+            const username = email.trim();
+            const existingUser = await db.user.findOne({ where: { email: username } });
+            const existingSA = await db.service_accounts.findOne({ where: { email: username } });
             if (existingUser || existingSA) {
                 return res.status(409).send({
-                    message: "Email already exists in the system."
+                    message: "Username / Email already exists in the system."
                 });
             }
-            sa.email = email;
+            sa.email = username;
         }
 
-        if (name) sa.name = name;
+        if (name) sa.name = name.trim();
         if (role_id) {
             const role = await db.roles.findByPk(role_id);
             if (!role) {
@@ -3052,6 +4171,17 @@ exports.updateServiceAccount = async (req, res) => {
         }
         if (active !== undefined) {
             sa.active = active;
+        }
+        if (context_path !== undefined) {
+            if (context_path === null || (typeof context_path === 'string' && !context_path.trim())) {
+                sa.context_path = null;
+            } else if (typeof context_path === 'string') {
+                let formattedContextPath = context_path.trim();
+                if (!formattedContextPath.startsWith('/')) {
+                    formattedContextPath = '/' + formattedContextPath;
+                }
+                sa.context_path = formattedContextPath;
+            }
         }
 
         await sa.save();
@@ -3102,3 +4232,410 @@ exports.deleteServiceAccount = async (req, res) => {
         res.status(500).send({ message: err.message });
     }
 };
+
+/**
+ * Get proxy attendance device violation logs (Admin / HR)
+ * GET /api/admin/device-violations
+ */
+exports.getDeviceViolations = async (req, res) => {
+    const { status, page = 1, limit = 50 } = req.query;
+    const offset = (page - 1) * limit;
+
+    try {
+        const whereClause = {};
+        if (status) {
+            whereClause.status = status;
+        }
+
+        const { count, rows } = await db.device_violation_logs.findAndCountAll({
+            where: whereClause,
+            include: [
+                {
+                    model: db.user,
+                    as: 'attempted_user',
+                    attributes: ['staffid', 'firstname', 'lastname', 'email', 'role']
+                },
+                {
+                    model: db.user,
+                    as: 'bound_user',
+                    attributes: ['staffid', 'firstname', 'lastname', 'email', 'role']
+                },
+                {
+                    model: db.user,
+                    as: 'resolver',
+                    attributes: ['staffid', 'firstname', 'lastname']
+                }
+            ],
+            order: [['created_at', 'DESC']],
+            limit: parseInt(limit),
+            offset: parseInt(offset)
+        });
+
+        res.status(200).send({
+            total: count,
+            pages: Math.ceil(count / limit),
+            currentPage: parseInt(page),
+            violations: rows
+        });
+    } catch (err) {
+        console.error("Error fetching device violations:", err);
+        res.status(500).send({ message: err.message || "Failed to fetch device violation logs." });
+    }
+};
+
+/**
+ * Update device violation status (Admin / HR)
+ * PUT /api/admin/device-violations/:id
+ */
+exports.updateDeviceViolationStatus = async (req, res) => {
+    const { id } = req.params;
+    const { status, hr_notes } = req.body;
+
+    if (!['REPORTED', 'REVIEWED', 'RESOLVED'].includes(status)) {
+        return res.status(400).send({ message: "Invalid status value." });
+    }
+
+    try {
+        const violation = await db.device_violation_logs.findByPk(id);
+        if (!violation) {
+            return res.status(404).send({ message: "Violation log not found." });
+        }
+
+        await violation.update({
+            status,
+            hr_notes: hr_notes !== undefined ? hr_notes : violation.hr_notes,
+            resolved_by: status === 'RESOLVED' ? req.userId : violation.resolved_by,
+            resolved_at: status === 'RESOLVED' ? new Date() : violation.resolved_at
+        });
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'DeviceViolation',
+            entity_id: id,
+            affected_user_id: violation.staff_id || null,
+            description: `Updated device violation status to ${status} for staff ID ${violation.staff_id}`,
+            old_values: { status: violation.status, hr_notes: violation.hr_notes },
+            new_values: { status, hr_notes },
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
+        res.status(200).send({ message: "Violation status updated successfully.", violation });
+    } catch (err) {
+        console.error("Error updating violation status:", err);
+        res.status(500).send({ message: err.message || "Failed to update violation status." });
+    }
+};
+
+/**
+ * Reset device binding for an employee (Admin / HR)
+ * POST /api/admin/reset-employee-device/:staffId
+ */
+exports.resetEmployeeDevice = async (req, res) => {
+    const { staffId } = req.params;
+    const { reason } = req.body;
+
+    try {
+        const user = await db.user.findOne({ where: { staffid: staffId } });
+        if (!user) {
+            return res.status(404).send({ message: "Employee not found." });
+        }
+
+        const result = await deviceSecurity.resetEmployeeDeviceBinding(staffId, req.userId, reason);
+
+        // Log admin activity
+        await logActivity({
+            admin_id: req.userId,
+            action: 'UPDATE',
+            entity: 'EmployeeDevice',
+            entity_id: staffId,
+            description: `Reset mobile device binding for ${user.firstname} ${user.lastname} (Staff ID: ${staffId}). Reason: ${reason || 'Admin reset'}`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
+        res.status(200).send({
+            message: `Device binding reset successfully for ${user.firstname} ${user.lastname}. They can now bind a new device on their next attendance attempt.`,
+            clearedCount: result.count
+        });
+    } catch (err) {
+        console.error("Error resetting employee device:", err);
+        res.status(500).send({ message: err.message || "Failed to reset employee device binding." });
+    }
+};
+
+/**
+ * Get change and audit history for a specific staff member
+ * GET /api/admin/users/:id/change-history
+ */
+exports.getStaffChangeHistory = async (req, res) => {
+    const { id } = req.params;
+    const staffId = parseInt(id);
+    const { category = 'all', page = 1, limit = 50, search = '', duration = '30d', startDate = '', endDate = '' } = req.query;
+
+    try {
+        const targetUser = await TblStaff.findByPk(staffId);
+        if (!targetUser) {
+            return res.status(404).send({ message: "Staff member not found." });
+        }
+
+        // Check permission: subordinates or all
+        const currentUser = await TblStaff.findByPk(req.userId);
+        const Role = db.roles;
+        const currentUserRole = currentUser?.role ? await Role.findByPk(currentUser.role) : null;
+
+        const perm = currentUserRole?.can_view_change_history;
+
+        const canViewAll = perm === 'all';
+        const canViewSubordinates = perm === 'subordinates';
+
+        if (!canViewAll) {
+            if (canViewSubordinates) {
+                // Must be the staff member themselves or an approving manager
+                if (staffId !== req.userId && targetUser.approving_manager_id !== req.userId) {
+                    return res.status(403).send({ message: "You only have permission to view your direct subordinates." });
+                }
+            } else {
+                return res.status(403).send({ message: "You do not have permission to view staff history." });
+            }
+        }
+
+        const Op = db.Sequelize.Op;
+        const whereClause = {
+            [Op.or]: [
+                { affected_user_id: staffId },
+                { entity: 'User', entity_id: staffId }
+            ],
+            action: {
+                [Op.notIn]: ['LOGIN', 'LOGOUT', 'BADGE_QR_CHECK_IN', 'BADGE_QR_CHECK_OUT', 'KIOSK_CHECK_IN', 'KIOSK_CHECK_OUT', 'CHECK_IN', 'CHECK_OUT', 'WFH_CHECK_IN', 'WFH_CHECK_OUT']
+            }
+        };
+
+        // Date duration filter
+        if (startDate || endDate) {
+            whereClause.createdAt = {};
+            const tz = await getAppTimezone();
+            if (startDate) {
+                const [sUTC] = getUTCBounds(startDate, tz);
+                whereClause.createdAt[Op.gte] = sUTC;
+            }
+            if (endDate) {
+                const [, eUTC] = getUTCBounds(endDate, tz);
+                whereClause.createdAt[Op.lte] = eUTC;
+            }
+        } else if (duration && duration !== 'all') {
+            const now = new Date();
+            if (duration === '7d') {
+                whereClause.createdAt = { [Op.gte]: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000) };
+            } else if (duration === '30d') {
+                whereClause.createdAt = { [Op.gte]: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000) };
+            } else if (duration === '90d') {
+                whereClause.createdAt = { [Op.gte]: new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000) };
+            } else if (duration === 'this_month') {
+                whereClause.createdAt = { [Op.gte]: new Date(now.getFullYear(), now.getMonth(), 1) };
+            } else if (duration === 'this_year') {
+                whereClause.createdAt = { [Op.gte]: new Date(now.getFullYear(), 0, 1) };
+            }
+        }
+
+        if (search && search.trim()) {
+            whereClause[Op.and] = [
+                {
+                    [Op.or]: [
+                        { description: { [Op.like]: `%${search.trim()}%` } },
+                        { action: { [Op.like]: `%${search.trim()}%` } },
+                        { entity: { [Op.like]: `%${search.trim()}%` } }
+                    ]
+                }
+            ];
+        }
+
+        const ActivityLog = db.activity_logs;
+        const rows = await ActivityLog.findAll({
+            where: whereClause,
+            include: [
+                {
+                    model: db.user,
+                    as: 'admin',
+                    attributes: ['staffid', 'firstname', 'lastname', 'email', 'role']
+                }
+            ],
+            order: [['createdAt', 'DESC']],
+            limit: 250 // reasonable maximum to categorize and paginate cleanly
+        });
+
+        // Fetch all roles for displaying changer's role title
+        const allRoles = await Role.findAll();
+        const roleMap = {};
+        allRoles.forEach(r => { roleMap[r.id] = r.display_name || r.name; });
+
+        // Map and enrich each history event
+        const enriched = rows.map(log => {
+            const raw = log.toJSON();
+            const admin = raw.admin;
+            const isSelf = raw.admin_id === staffId;
+            const adminRoleName = admin?.role ? (roleMap[admin.role] || `Role #${admin.role}`) : null;
+
+            // Determine categorized tag
+            let cat = 'profile';
+            let catLabel = 'Profile';
+            let iconType = 'profile';
+
+            const desc = (raw.description || '').toLowerCase();
+            const newVals = raw.new_values || {};
+            const oldVals = raw.old_values || {};
+            const roleChanged = Boolean(newVals.role && oldVals.role !== newVals.role);
+            const managerChanged = Boolean(newVals.approving_manager && oldVals.approving_manager !== newVals.approving_manager);
+            const workModeChanged = Boolean(newVals.work_mode && oldVals.work_mode && String(oldVals.work_mode).trim() !== String(newVals.work_mode).trim());
+            const activeChanged = Boolean(newVals.active !== undefined && oldVals.active !== undefined && newVals.active !== oldVals.active);
+
+            const hasOrgDiff = Boolean(
+                managerChanged ||
+                roleChanged ||
+                workModeChanged ||
+                activeChanged ||
+                desc.includes('reporting manager') ||
+                desc.includes('manager from') ||
+                desc.includes('role from') ||
+                desc.includes('work mode to') ||
+                desc.includes('deactivated account') ||
+                desc.includes('activated account')
+            );
+
+            if (['UserLeaveType', 'LeaveRequest', 'TimeOffRequest'].includes(raw.entity)) {
+                cat = 'leave';
+                catLabel = 'Leave & Balance';
+                iconType = 'leave';
+            } else if (hasOrgDiff) {
+                cat = 'org';
+                catLabel = 'Org Structure';
+                iconType = 'org';
+            } else if (raw.action === 'PASSWORD_RESET' || raw.action === 'PASSWORD_CHANGE') {
+                cat = 'security';
+                catLabel = 'Security & Auth';
+                iconType = 'security';
+            } else if (['AttendanceLog', 'OnDutyLog'].includes(raw.entity)) {
+                cat = 'attendance';
+                catLabel = 'Attendance & OD';
+                iconType = 'attendance';
+            } else if (['UserOnboarding', 'UserDeclaration'].includes(raw.entity)) {
+                cat = 'profile';
+                catLabel = 'Profile & Onboarding';
+                iconType = 'profile';
+            } else {
+                cat = 'profile';
+                catLabel = 'Profile & Bio';
+                iconType = 'profile';
+            }
+
+            // Friendly human readable title
+            let actionTitle = raw.action;
+            if (raw.entity === 'UserLeaveType') {
+                actionTitle = 'Leave Quotas Updated';
+            } else if (raw.entity === 'LeaveRequest') {
+                actionTitle = raw.action === 'APPROVE' ? 'Leave Request Approved' : (raw.action === 'REJECT' ? 'Leave Request Rejected' : 'Leave Request Submitted');
+            } else if (raw.entity === 'TimeOffRequest') {
+                actionTitle = raw.action === 'APPROVE' ? 'Time-Off Approved' : (raw.action === 'REJECT' ? 'Time-Off Rejected' : 'Time-Off Request Submitted');
+            } else if (raw.entity === 'OnDutyLog') {
+                actionTitle = raw.action === 'APPROVE' ? 'On-Duty Visit Approved' : (raw.action === 'REJECT' ? 'On-Duty Request Rejected' : 'On-Duty Logged');
+            } else if (raw.entity === 'AttendanceLog') {
+                actionTitle = raw.action === 'CREATE' ? 'Manual Attendance Added' : 'Attendance Log Adjusted';
+            } else if (raw.action === 'PASSWORD_RESET' || raw.action === 'PASSWORD_CHANGE') {
+                actionTitle = 'Password Reset by Admin';
+            } else if (cat === 'org') {
+                if (managerChanged || desc.includes('reporting manager') || desc.includes('manager from')) {
+                    actionTitle = 'Reporting Manager Updated';
+                } else if (roleChanged || desc.includes('role from')) {
+                    actionTitle = 'Staff Role Updated';
+                } else if (workModeChanged || desc.includes('work mode to')) {
+                    actionTitle = 'Work Mode Updated';
+                } else if (activeChanged || desc.includes('deactivated account') || desc.includes('activated account')) {
+                    actionTitle = 'Account Status Changed';
+                } else {
+                    actionTitle = 'Org Structure Updated';
+                }
+            } else if (raw.entity === 'User' && raw.action === 'CREATE') {
+                actionTitle = 'User Account Created';
+            } else if (raw.entity === 'UserOnboarding') {
+                if (desc.includes('no changes') || desc.includes('saved with no changes') || desc.includes('reviewed')) {
+                    actionTitle = 'Profile Reviewed / Saved';
+                } else if (desc.includes('activation email') || desc.includes('welcome')) {
+                    actionTitle = 'Welcome Email Sent';
+                } else if (raw.new_values && Object.keys(raw.new_values).length > 0) {
+                    actionTitle = 'Profile Details Updated';
+                } else {
+                    actionTitle = 'Joining Profile Saved';
+                }
+            } else if (raw.entity === 'UserDeclaration') {
+                actionTitle = 'Employee Declaration Signed';
+            } else {
+                actionTitle = 'Staff Profile Updated';
+            }
+
+            return {
+                id: raw.id,
+                action: raw.action,
+                actionTitle,
+                entity: raw.entity,
+                category: cat,
+                categoryLabel: catLabel,
+                iconType,
+                description: raw.description,
+                old_values: raw.old_values,
+                new_values: raw.new_values,
+                createdAt: raw.createdAt,
+                changer: {
+                    id: raw.admin_id,
+                    name: isSelf 
+                        ? `${targetUser.firstname} ${targetUser.lastname} (Self)` 
+                        : (admin ? `${admin.firstname} ${admin.lastname}` : `Admin #${raw.admin_id}`),
+                    email: admin?.email || null,
+                    role: isSelf ? 'Employee (Self)' : (adminRoleName || 'Administrator'),
+                    isSelf
+                }
+            };
+        });
+
+        // Compute counts across all categories
+        const counts = {
+            all: enriched.length,
+            leave: enriched.filter(e => e.category === 'leave').length,
+            org: enriched.filter(e => e.category === 'org').length,
+            profile: enriched.filter(e => e.category === 'profile' || e.category === 'security').length,
+            attendance: enriched.filter(e => e.category === 'attendance').length
+        };
+
+        // Filter by category if requested
+        let filtered = enriched;
+        if (category === 'leave') {
+            filtered = enriched.filter(e => e.category === 'leave');
+        } else if (category === 'org') {
+            filtered = enriched.filter(e => e.category === 'org');
+        } else if (category === 'profile') {
+            filtered = enriched.filter(e => e.category === 'profile' || e.category === 'security');
+        } else if (category === 'attendance') {
+            filtered = enriched.filter(e => e.category === 'attendance');
+        }
+
+        const pageSize = parseInt(limit);
+        const currentPage = parseInt(page);
+        const startIndex = (currentPage - 1) * pageSize;
+        const pagedItems = filtered.slice(startIndex, startIndex + pageSize);
+
+        res.status(200).send({
+            success: true,
+            counts,
+            total: filtered.length,
+            page: currentPage,
+            limit: pageSize,
+            totalPages: Math.ceil(filtered.length / pageSize),
+            history: pagedItems
+        });
+
+    } catch (err) {
+        console.error("Error in getStaffChangeHistory:", err);
+        res.status(500).send({ message: err.message || "Failed to retrieve staff change history." });
+    }
+};
+

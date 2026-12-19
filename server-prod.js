@@ -66,6 +66,7 @@ app.get('/', (req, res) => {
 require('./routes/auth.routes')(app);
 require('./routes/role.routes')(app);
 require("./routes/leavetype.routes")(app);
+require("./routes/holiday.routes")(app);
 require('./routes/leave.routes')(app);
 require('./routes/userleavetype.routes')(app);
 require('./routes/onduty.routes')(app);
@@ -77,7 +78,8 @@ require('./routes/email.routes')(app);
 require('./routes/setting.routes')(app);
 require('./routes/timeoff.routes')(app);
 require('./routes/onboarding.routes')(app);
-require('./routes/facial_attendance.routes')(app);
+require('./routes/attendance.routes')(app);
+require('./routes/manual_attendance.routes')(app);
 
 // Sync database and start HTTPS server
 db.sequelize.sync()
