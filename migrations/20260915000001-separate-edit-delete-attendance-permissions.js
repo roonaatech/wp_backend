@@ -27,15 +27,24 @@ module.exports = {
             console.log("Column 'can_delete_attendance' already exists, skipping addition.");
         }
 
-        // Backfill values from can_manage_attendance if present
+        // Backfill only newly added columns from can_manage_attendance if present
         if (tableInfo.can_manage_attendance) {
-            await queryInterface.sequelize.query(`
-                UPDATE roles 
-                SET can_edit_attendance = can_manage_attendance,
-                    can_delete_attendance = can_manage_attendance
-                WHERE can_manage_attendance IS NOT NULL AND can_manage_attendance != 'none'
-            `);
-            console.log("Backfilled can_edit_attendance and can_delete_attendance from can_manage_attendance.");
+            if (!tableInfo.can_edit_attendance) {
+                await queryInterface.sequelize.query(`
+                    UPDATE roles 
+                    SET can_edit_attendance = can_manage_attendance
+                    WHERE can_manage_attendance IS NOT NULL AND can_manage_attendance != 'none'
+                `);
+                console.log("Backfilled can_edit_attendance from can_manage_attendance.");
+            }
+            if (!tableInfo.can_delete_attendance) {
+                await queryInterface.sequelize.query(`
+                    UPDATE roles 
+                    SET can_delete_attendance = can_manage_attendance
+                    WHERE can_manage_attendance IS NOT NULL AND can_manage_attendance != 'none'
+                `);
+                console.log("Backfilled can_delete_attendance from can_manage_attendance.");
+            }
         }
     },
 
