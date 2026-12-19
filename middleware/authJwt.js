@@ -382,6 +382,33 @@ const canManageOnboarding = async (req, res, next) => {
     }
 };
 
+const canManageOnboardingOrUsers = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (
+            role.can_manage_onboarding === true ||
+            role.can_manage_users === 'all' ||
+            role.can_manage_users === 'subordinates'
+        ) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to edit employee profiles!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
 const canManageManualAttendance = async (req, res, next) => {
     try {
         const role = await getRoleForRequest(req);
@@ -428,6 +455,35 @@ const canViewUsers = async (req, res, next) => {
 
         res.status(403).send({
             message: "You don't have permission to view users!"
+        });
+    } catch (error) {
+        console.error('Auth middleware error:', error);
+        return res.status(500).send({
+            message: "Unable to validate User role!"
+        });
+    }
+};
+
+const canViewLeaveBalance = async (req, res, next) => {
+    try {
+        const role = await getRoleForRequest(req);
+        if (!role) {
+            return res.status(403).send({ message: "User or Role not found or account is inactive." });
+        }
+
+        if (
+            (role.can_view_users && role.can_view_users !== 'none') ||
+            (role.can_manage_users && role.can_manage_users !== 'none') ||
+            (role.can_approve_leave && role.can_approve_leave !== 'none') ||
+            (role.can_approve_onduty && role.can_approve_onduty !== 'none') ||
+            (role.can_approve_timeoff && role.can_approve_timeoff !== 'none')
+        ) {
+            next();
+            return;
+        }
+
+        res.status(403).send({
+            message: "You don't have permission to view user leave balance!"
         });
     } catch (error) {
         console.error('Auth middleware error:', error);
@@ -787,8 +843,10 @@ const authJwt = {
     canManageUsers: canManageUsers,
     canManageServiceAccounts: canManageServiceAccounts,
     canManageOnboarding: canManageOnboarding,
+    canManageOnboardingOrUsers: canManageOnboardingOrUsers,
     canManageManualAttendance: canManageManualAttendance,
     canViewUsers: canViewUsers,
+    canViewLeaveBalance: canViewLeaveBalance,
     canViewChangeHistory: canViewChangeHistory,
     canViewReports: canViewReports,
     canManageActiveOnDuty: canManageActiveOnDuty,

@@ -40,10 +40,10 @@ module.exports = function (app) {
         controller.getEmployeeExtendedProfile
     );
     
-    // Update employee extended profile (Admin/HR only)
+    // Update employee extended profile (Admin/HR or users with manage users permission)
     app.put(
         "/api/onboarding/employee/:id", 
-        [authJwt.verifyToken, authJwt.canManageOnboarding, upload.any()], 
+        [authJwt.verifyToken, authJwt.canManageOnboardingOrUsers, upload.any()], 
         controller.updateEmployeeExtendedProfile
     );
     

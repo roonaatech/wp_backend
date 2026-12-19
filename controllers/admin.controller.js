@@ -3610,7 +3610,7 @@ exports.getUserYearlyHistory = async (req, res) => {
         const requestor = await Staff.findByPk(requestorId);
         const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
         const isAdmin = userRole && userRole.can_manage_users === 'all';
-        const canViewAll = userRole && (userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
 
         console.log(`canViewAll: ${canViewAll}, isAdmin: ${isAdmin}, role:`, userRole ? userRole.toJSON() : null);
 
@@ -3749,7 +3749,7 @@ exports.getUserAttendanceHistory = async (req, res) => {
         const requestor = await Staff.findByPk(requestorId);
         const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
         const isAdmin = userRole && userRole.can_manage_users === 'all';
-        const canViewAll = userRole && (userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
 
         if (!canViewAll) {
             const targetUser = await Staff.findByPk(targetUserId);

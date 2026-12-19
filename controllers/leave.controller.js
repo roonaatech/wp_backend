@@ -1555,6 +1555,27 @@ exports.getUserLeaveBalance = async (req, res) => {
             });
         }
 
+        // Enforce scope check: allow self or any 'all' scope permission; otherwise require subordinate relationship
+        const requestorId = req.userId;
+        if (parseInt(requestorId) !== parseInt(userId)) {
+            const requestor = await TblStaff.findByPk(requestorId);
+            const Role = db.roles;
+            const requestorRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
+            const canViewAll = requestorRole && (
+                requestorRole.can_view_users === 'all' ||
+                requestorRole.can_manage_users === 'all' ||
+                requestorRole.can_approve_leave === 'all' ||
+                requestorRole.can_approve_onduty === 'all' ||
+                requestorRole.can_approve_timeoff === 'all' ||
+                requestorRole.hierarchy_level === 0
+            );
+            if (!canViewAll && parseInt(user.approving_manager_id) !== parseInt(requestorId)) {
+                return res.status(403).send({
+                    message: "Access denied. You can only view leave balance for your subordinates."
+                });
+            }
+        }
+
         console.log(`[BALANCE] User gender: ${user.gender}`);
 
         const currentYear = new Date().getFullYear();

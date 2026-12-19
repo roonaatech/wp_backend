@@ -542,8 +542,8 @@ exports.getAttendanceLogsReport = async (req, res) => {
         const currentUser = await User.findByPk(req.userId);
         const userRole = currentUser?.role ? await Role.findByPk(currentUser.role) : null;
 
-        const canViewAllReports = userRole && userRole.can_view_reports === 'all';
-        const canViewSubordinateReports = userRole && (userRole.can_view_reports === 'subordinates' || userRole.can_view_reports === 'all');
+        const canViewAllReports = userRole && userRole.can_view_attendance_report === 'all';
+        const canViewSubordinateReports = userRole && (userRole.can_view_attendance_report === 'subordinates' || userRole.can_view_attendance_report === 'all');
 
         let allowedStaffIds = [];
         if (!canViewAllReports && canViewSubordinateReports) {

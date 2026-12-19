@@ -558,6 +558,24 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             });
         }
 
+        // Scope check: users editing via can_manage_users='subordinates' can only edit direct subordinates
+        const hasFullEditAccess = callerRole && (
+            callerRole.can_manage_onboarding === true ||
+            callerRole.can_manage_users === 'all' ||
+            callerRole.hierarchy_level === 0
+        );
+        if (!hasFullEditAccess) {
+            const isSubordinate = callerRole &&
+                callerRole.can_manage_users === 'subordinates' &&
+                parseInt(user.approving_manager_id) === parseInt(req.userId);
+            if (!isSubordinate) {
+                await transaction.rollback();
+                return res.status(403).send({
+                    message: "Access denied. You can only edit profiles of your subordinates."
+                });
+            }
+        }
+
         // Validate basic fields
         if (!firstname || !lastname || !email || !role || !date_of_birth || !date_of_joining) {
             await transaction.rollback();

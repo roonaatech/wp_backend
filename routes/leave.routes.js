@@ -384,7 +384,7 @@ module.exports = function (app) {
      */
     app.get(
         "/api/leave/user-balance/:userId",
-        [authJwt.verifyToken, authJwt.isManagerOrAdmin],
+        [authJwt.verifyToken, authJwt.canViewLeaveBalance],
         controller.getUserLeaveBalance
     );
 
