@@ -2541,21 +2541,33 @@ exports.getDashboardStats = async (req, res) => {
             staffFilter = { staff_id: { [Op.in]: reporteeIds } };
         }
 
+        // Fetch staff list first so all widget counts reflect ONLY active staff
+        const userStaffFilter = canViewAllReports ? {} : { staffid: { [Op.in]: reporteeIds } };
+        const staffList = await TblStaff.findAll({
+            where: userStaffFilter,
+            attributes: ['staffid', 'role', 'active', 'gender', 'work_mode', 'datecreated'],
+            raw: true
+        });
+        const activeStaffIds = staffList.filter(u => u.active === 1).map(u => u.staffid);
+        const activeStaffWhere = { staff_id: { [Op.in]: activeStaffIds } };
+
         const attendanceEnabled = await isAttendanceModuleEnabled();
 
         const results = await Promise.all([
             // Total users (for admin: all users, for manager: their reportees)
             canViewAllReports ? TblStaff.count() : TblStaff.count({ where: { approving_manager_id: req.userId } }),
-            // New users added today
+            // New active users added today
             TblStaff.count({
                 where: {
+                    active: 1,
                     datecreated: { [Op.gte]: today },
                     ...(canViewAllReports ? {} : { approving_manager_id: req.userId })
                 }
             }),
-            // New users added yesterday
+            // New active users added yesterday
             TblStaff.count({
                 where: {
+                    active: 1,
                     datecreated: {
                         [Op.gte]: yesterday,
                         [Op.lt]: today
@@ -2563,7 +2575,7 @@ exports.getDashboardStats = async (req, res) => {
                     ...(canViewAllReports ? {} : { approving_manager_id: req.userId })
                 }
             }),
-            // Distinct staff attendance from AttendanceLog today
+            // Distinct active staff attendance from AttendanceLog today
             attendanceEnabled
                 ? AttendanceLog.findAll({
                     attributes: [
@@ -2574,12 +2586,12 @@ exports.getDashboardStats = async (req, res) => {
                             { date: todayDateOnly },
                             { check_in_time: { [Op.gte]: today } }
                         ],
-                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                        ...activeStaffWhere
                     },
                     raw: true
                 }).then(result => parseInt(result[0]?.distinct_staff) || 0)
                 : Promise.resolve(0),
-            // Distinct staff attendance from AttendanceLog yesterday
+            // Distinct active staff attendance from AttendanceLog yesterday
             attendanceEnabled
                 ? AttendanceLog.findAll({
                     attributes: [
@@ -2590,91 +2602,91 @@ exports.getDashboardStats = async (req, res) => {
                             { date: yesterdayDateOnly },
                             { check_in_time: { [Op.gte]: yesterday, [Op.lt]: today } }
                         ],
-                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                        ...activeStaffWhere
                     },
                     raw: true
                 }).then(result => parseInt(result[0]?.distinct_staff) || 0)
                 : Promise.resolve(0),
-            // On duty count
+            // On duty count (active staff only)
             OnDutyLog.count({
                 where: {
                     end_time: null,
                     start_time: { [Op.gte]: today },
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Pending leave approvals
+            // Pending leave approvals (active staff only)
             LeaveRequest.count({
                 where: {
                     status: 'Pending',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Approved leaves
+            // Approved leaves (active staff only)
             LeaveRequest.count({
                 where: {
                     status: 'Approved',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Rejected leaves
+            // Rejected leaves (active staff only)
             LeaveRequest.count({
                 where: {
                     status: 'Rejected',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Pending on-duty approvals (only those that have ended)
+            // Pending on-duty approvals (only those that have ended, active staff only)
             OnDutyLog.count({
                 where: {
                     status: 'Pending',
                     end_time: { [Op.ne]: null },
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Approved on-duty logs
+            // Approved on-duty logs (active staff only)
             OnDutyLog.count({
                 where: {
                     status: 'Approved',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Rejected on-duty logs
+            // Rejected on-duty logs (active staff only)
             OnDutyLog.count({
                 where: {
                     status: 'Rejected',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Active on-duty logs (end_time is null)
+            // Active on-duty logs (end_time is null, active staff only)
             OnDutyLog.count({
                 where: {
                     end_time: null,
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Pending time-off
+            // Pending time-off (active staff only)
             TimeOffRequest.count({
                 where: {
                     status: 'Pending',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Approved time-off
+            // Approved time-off (active staff only)
             TimeOffRequest.count({
                 where: {
                     status: 'Approved',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Rejected time-off
+            // Rejected time-off (active staff only)
             TimeOffRequest.count({
                 where: {
                     status: 'Rejected',
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 }
             }),
-            // Active attendance sessions currently clocked in without check-out
+            // Active attendance sessions currently clocked in without check-out (active staff only)
             attendanceEnabled
                 ? AttendanceLog.count({
                     where: {
@@ -2683,11 +2695,11 @@ exports.getDashboardStats = async (req, res) => {
                             { check_in_time: { [Op.gte]: today } }
                         ],
                         check_out_time: null,
-                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                        ...activeStaffWhere
                     }
                 })
                 : Promise.resolve(0),
-            // Completed attendance sessions today
+            // Completed attendance sessions today (active staff only)
             attendanceEnabled
                 ? AttendanceLog.count({
                     where: {
@@ -2696,7 +2708,7 @@ exports.getDashboardStats = async (req, res) => {
                             { check_in_time: { [Op.gte]: today } }
                         ],
                         check_out_time: { [Op.ne]: null },
-                        ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                        ...activeStaffWhere
                     }
                 })
                 : Promise.resolve(0)
@@ -2739,20 +2751,12 @@ exports.getDashboardStats = async (req, res) => {
             presentTrend = 100;
         }
 
-        // Fetch detailed workforce distributions for HR and Leadership
-        const userStaffFilter = canViewAllReports ? {} : { staffid: { [Op.in]: reporteeIds } };
-        const staffList = await TblStaff.findAll({
-            where: userStaffFilter,
-            attributes: ['staffid', 'role', 'active', 'gender', 'work_mode', 'datecreated'],
-            raw: true
-        });
-
         const allRoles = await Role.findAll({ attributes: ['id', 'name', 'display_name'], raw: true });
         const roleMap = {};
         allRoles.forEach(r => { roleMap[r.id] = r.display_name || r.name; });
 
-        // Onboarding Pipeline and employee profile metrics
-        const profileFilter = canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } };
+        // Onboarding Pipeline and employee profile metrics (active staff only)
+        const profileFilter = activeStaffWhere;
         let employeeProfiles = [];
         try {
             employeeProfiles = await db.employee_profiles.findAll({
@@ -2833,20 +2837,21 @@ exports.getDashboardStats = async (req, res) => {
                     else if (age <= 49) ageBuckets['35 - 49 Yrs']++;
                     else ageBuckets['50+ Yrs']++;
                 }
+
+                // Only include active staff in work mode, gender, and role distributions
+                const wm = u.work_mode || 'Office';
+                workModes[wm] = (workModes[wm] || 0) + 1;
+
+                if (u.gender === 'Male') genderDist.Male++;
+                else if (u.gender === 'Female') genderDist.Female++;
+                else if (u.gender === 'Transgender') genderDist.Other++;
+                else genderDist.Unassigned++;
+
+                const rName = roleMap[u.role] || (u.role ? `Role #${u.role}` : 'Unassigned');
+                roleDistMap[rName] = (roleDistMap[rName] || 0) + 1;
             } else {
                 inactiveStaff++;
             }
-
-            const wm = u.work_mode || 'Office';
-            workModes[wm] = (workModes[wm] || 0) + 1;
-
-            if (u.gender === 'Male') genderDist.Male++;
-            else if (u.gender === 'Female') genderDist.Female++;
-            else if (u.gender === 'Transgender') genderDist.Other++;
-            else genderDist.Unassigned++;
-
-            const rName = roleMap[u.role] || (u.role ? `Role #${u.role}` : 'Unassigned');
-            roleDistMap[rName] = (roleDistMap[rName] || 0) + 1;
         });
 
         const tenureDistribution = {
@@ -2873,13 +2878,13 @@ exports.getDashboardStats = async (req, res) => {
                         { check_in_time: { [Op.gte]: today } }
                     ],
                     check_out_time: { [Op.ne]: null },
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 },
                 raw: true
             }).then(res => parseInt(res[0]?.distinct_staff) || 0)
             : 0;
 
-        // Distinct staff on approved leave today
+        // Distinct active staff on approved leave today
         const onLeaveStaffToday = await LeaveRequest.findAll({
             attributes: [
                 [db.sequelize.fn('COUNT', db.sequelize.fn('DISTINCT', db.sequelize.col('staff_id'))), 'distinct_staff']
@@ -2888,7 +2893,7 @@ exports.getDashboardStats = async (req, res) => {
                 status: 'Approved',
                 start_date: { [Op.lte]: todayDateOnly },
                 end_date: { [Op.gte]: todayDateOnly },
-                ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                ...activeStaffWhere
             },
             raw: true
         }).then(res => parseInt(res[0]?.distinct_staff) || 0);
@@ -2910,22 +2915,22 @@ exports.getDashboardStats = async (req, res) => {
             totalAbsentsPct: activeStaff > 0 ? Math.round((totalAbsentsStaff / activeStaff) * 100) : 0
         };
 
-        // Leave type breakdown
+        // Leave type breakdown (active staff only)
         const leaveTypeCounts = await LeaveRequest.findAll({
             attributes: ['leave_type', [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']],
             where: {
-                ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                ...activeStaffWhere
             },
             group: ['leave_type'],
             raw: true
         });
 
-        // Punch sources breakdown
+        // Punch sources breakdown (active staff only)
         const punchSourceCounts = attendanceEnabled
             ? await AttendanceLog.findAll({
                 attributes: ['punch_source', [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']],
                 where: {
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 },
                 group: ['punch_source'],
                 raw: true
@@ -2943,11 +2948,11 @@ exports.getDashboardStats = async (req, res) => {
             raw: true
         });
 
-        // Recent punch activity feed (latest 6 records)
+        // Recent punch activity feed (latest 6 records, active staff only)
         const recentLogs = attendanceEnabled
             ? await AttendanceLog.findAll({
                 where: {
-                    ...(canViewAllReports ? {} : { staff_id: { [Op.in]: reporteeIds } })
+                    ...activeStaffWhere
                 },
                 order: [['id', 'DESC']],
                 limit: 6,
