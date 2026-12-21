@@ -275,11 +275,11 @@ exports.applyTimeOff = async (req, res) => {
             if (user && user.approving_manager_id) {
                 manager = await Staff.findByPk(user.approving_manager_id);
                 if (manager && manager.email) {
-                    await emailService.sendTemplateEmail(manager.email, "leave_applied", { // Reusing leave template or create a new one
+                    await emailService.sendTemplateEmail(manager.email, "timeoff_applied", {
                         user_name: `${user.firstname} ${user.lastname}`,
-                        leave_type: "Time Off",
-                        start_date: `${date} ${start_time}`,
-                        end_date: `${date} ${end_time}`,
+                        date: date,
+                        start_time: start_time,
+                        end_time: end_time,
                         reason: reason
                     });
                     
@@ -291,6 +291,18 @@ exports.applyTimeOff = async (req, res) => {
                         reason: reason
                     });
                 }
+            }
+
+            // Send Confirmation Email to Applicant
+            if (user && user.email) {
+                const managerEmail = (manager && manager.email) ? manager.email : null;
+                await emailService.sendTemplateEmail(user.email, "timeoff_applied_confirmation", {
+                    user_name: `${user.firstname} ${user.lastname}`,
+                    date: date,
+                    start_time: start_time,
+                    end_time: end_time,
+                    reason: reason
+                }, managerEmail);
             }
         } catch (emailErr) {
             console.error("Failed to send email:", emailErr);
@@ -515,6 +527,26 @@ exports.updateTimeOffStatus = async (req, res) => {
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
+
+        // Send Email Notification on Approved/Rejected
+        try {
+            if (requestingUser && requestingUser.email && (status === 'Approved' || status === 'Rejected')) {
+                const approver = await Staff.findByPk(req.userId, { attributes: ['email'] });
+                const managerEmail = approver && approver.email ? approver.email : null;
+                const templateSlug = status === 'Approved' ? 'timeoff_approved' : 'timeoff_rejected';
+
+                emailService.sendTemplateEmail(requestingUser.email, templateSlug, {
+                    user_name: `${requestingUser.firstname} ${requestingUser.lastname}`,
+                    date: timeOff.date,
+                    start_time: timeOff.start_time,
+                    end_time: timeOff.end_time,
+                    reason: timeOff.reason || "",
+                    rejection_reason: rejection_reason || ""
+                }, managerEmail);
+            }
+        } catch (emailErr) {
+            console.error("Failed to send time-off status email:", emailErr);
+        }
 
         res.status(200).send({ message: `Time-Off ${status} successfully!`, timeOff });
     } catch (err) {
