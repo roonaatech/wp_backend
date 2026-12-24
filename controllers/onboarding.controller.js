@@ -1806,7 +1806,15 @@ exports.approveCandidateOnboarding = async (req, res) => {
             return res.status(404).send({ message: "Employee profile not found." });
         }
 
-        if (profile.onboarding_status !== 'Pending_HR_Approval') {
+        const assignedLeaveCount = await db.user_leave_types.count({
+            where: { user_id: id },
+            transaction
+        });
+        const isAllowedToApprove =
+            profile.onboarding_status === 'Pending_HR_Approval' ||
+            (profile.onboarding_status !== 'Pending_Candidate' && assignedLeaveCount === 0);
+
+        if (!isAllowedToApprove) {
             await transaction.rollback();
             return res.status(400).send({ message: "Profile is not pending HR approval." });
         }
