@@ -892,8 +892,42 @@ exports.getAllUsers = async (req, res) => {
                         ]
                     });
                 } else if (s === 'unapproved') {
+                    // Match frontend Pending HR Approval logic:
+                    // Not Pending_Candidate, AND either no leaves assigned OR (Pending_HR_Approval with missing required details)
+                    const leaveTypesTable = db.user_leave_types.getTableName();
                     profileConditions.push({
-                        '$profile_info.onboarding_status$': 'Pending_HR_Approval'
+                        [Op.and]: [
+                            {
+                                [Op.or]: [
+                                    { '$profile_info.onboarding_status$': null },
+                                    { '$profile_info.onboarding_status$': { [Op.ne]: 'Pending_Candidate' } }
+                                ]
+                            },
+                            {
+                                [Op.or]: [
+                                    db.sequelize.literal(`NOT EXISTS (SELECT 1 FROM \`${leaveTypesTable}\` ult WHERE ult.user_id = \`${TblStaff.name}\`.\`staffid\`)`),
+                                    {
+                                        [Op.and]: [
+                                            { '$profile_info.onboarding_status$': 'Pending_HR_Approval' },
+                                            {
+                                                [Op.or]: [
+                                                    { email: null },
+                                                    { email: '' },
+                                                    { role: null },
+                                                    { role: 0 },
+                                                    { approving_manager_id: null },
+                                                    { '$profile_info.date_of_joining$': null },
+                                                    { work_mode: null },
+                                                    { work_mode: '' },
+                                                    { employment_type: null },
+                                                    { employment_type: '' }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
                     });
                 } else if (s === 'update_required') {
                     // Users missing any of: gender, reporting manager, email, date of birth, or declaration
