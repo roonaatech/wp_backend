@@ -851,6 +851,24 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             onboarding_place: (onboarding_place && onboarding_place.trim()) ? onboarding_place.trim() : (profile ? profile.onboarding_place : null)
         };
 
+        // If profile was Pending_HR_Approval and all required approval details are now present, mark as Completed
+        if (profile && profile.onboarding_status === 'Pending_HR_Approval') {
+            const hasAllApprovalDetails = Boolean(
+                updateUserData.email &&
+                updateUserData.role &&
+                updateUserData.approving_manager_id &&
+                profileData.date_of_joining &&
+                (updateUserData.work_mode || user.work_mode) &&
+                (updateUserData.employment_type || user.employment_type)
+            );
+            if (hasAllApprovalDetails) {
+                profileData.onboarding_status = 'Completed';
+                oldVals.onboarding_status = 'Pending_HR_Approval';
+                newVals.onboarding_status = 'Completed';
+                changeDescriptions.push('completed HR onboarding approval');
+            }
+        }
+
         // Compare profile fields
         const profileFieldLabels = {
             date_of_joining: 'date of joining',
