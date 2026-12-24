@@ -943,7 +943,7 @@ exports.getAllUsers = async (req, res) => {
             where: whereClause,
             attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'admin', 'gender', 'last_login', 'face_image_path', 'face_registered_at', 'work_mode', 'hybrid_office_days', 'employment_type'],
             include: [
-                { model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'date_of_birth'] },
+                { model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'date_of_birth', 'date_of_joining'] },
                 { model: db.employee_documents, as: 'documents', required: false, where: { document_type: 'photo' }, attributes: ['id', 'file_path', 'document_type'] }
             ],
             distinct: true,
@@ -958,8 +958,24 @@ exports.getAllUsers = async (req, res) => {
 
         const { count, rows } = await TblStaff.findAndCountAll(queryOptions);
 
+        // Fetch assigned leave type counts in one query for approval status checks
+        const staffIds = rows.map(u => u.staffid);
+        const leaveCountMap = {};
+        if (staffIds.length > 0) {
+            const leaveCounts = await db.user_leave_types.findAll({
+                attributes: ['user_id', [db.sequelize.fn('COUNT', db.sequelize.col('id')), 'count']],
+                where: { user_id: { [Op.in]: staffIds } },
+                group: ['user_id'],
+                raw: true
+            });
+            leaveCounts.forEach(lc => {
+                leaveCountMap[lc.user_id] = parseInt(lc.count, 10) || 0;
+            });
+        }
+
         // Fallback to Passport Size Photograph document if profile_info.image_path is not uploaded
         rows.forEach(user => {
+            user.setDataValue('assigned_leave_count', leaveCountMap[user.staffid] || 0);
             if ((!user.profile_info || !user.profile_info.image_path) && user.documents && user.documents.length > 0) {
                 const photoPath = user.documents[0].file_path;
                 if (!user.profile_info) {

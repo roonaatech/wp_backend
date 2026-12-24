@@ -497,6 +497,11 @@ exports.getEmployeeExtendedProfile = async (req, res) => {
             user.setDataValue('bound_device', activeDevice);
         }
 
+        const assignedLeaveCount = await db.user_leave_types.count({
+            where: { user_id: user.staffid }
+        });
+        user.setDataValue('assigned_leave_count', assignedLeaveCount);
+
         res.status(200).send(user);
 
     } catch (err) {
@@ -851,15 +856,20 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             onboarding_place: (onboarding_place && onboarding_place.trim()) ? onboarding_place.trim() : (profile ? profile.onboarding_place : null)
         };
 
-        // If profile was Pending_HR_Approval and all required approval details are now present, mark as Completed
+        // If profile was Pending_HR_Approval and all required approval details (including assigned leaves) are now present, mark as Completed
         if (profile && profile.onboarding_status === 'Pending_HR_Approval') {
+            const assignedLeaveCount = await db.user_leave_types.count({
+                where: { user_id: id },
+                transaction
+            });
             const hasAllApprovalDetails = Boolean(
                 updateUserData.email &&
                 updateUserData.role &&
                 updateUserData.approving_manager_id &&
                 profileData.date_of_joining &&
                 (updateUserData.work_mode || user.work_mode) &&
-                (updateUserData.employment_type || user.employment_type)
+                (updateUserData.employment_type || user.employment_type) &&
+                assignedLeaveCount > 0
             );
             if (hasAllApprovalDetails) {
                 profileData.onboarding_status = 'Completed';
@@ -1175,6 +1185,11 @@ exports.getMyProfile = async (req, res) => {
                 }
             }
         }
+
+        const assignedLeaveCount = await db.user_leave_types.count({
+            where: { user_id: user.staffid }
+        });
+        user.setDataValue('assigned_leave_count', assignedLeaveCount);
 
         res.status(200).send(user);
 
@@ -1791,7 +1806,15 @@ exports.approveCandidateOnboarding = async (req, res) => {
             return res.status(404).send({ message: "Employee profile not found." });
         }
 
-        if (profile.onboarding_status !== 'Pending_HR_Approval') {
+        const assignedLeaveCount = await db.user_leave_types.count({
+            where: { user_id: id },
+            transaction
+        });
+        const isAllowedToApprove =
+            profile.onboarding_status === 'Pending_HR_Approval' ||
+            (profile.onboarding_status !== 'Pending_Candidate' && assignedLeaveCount === 0);
+
+        if (!isAllowedToApprove) {
             await transaction.rollback();
             return res.status(400).send({ message: "Profile is not pending HR approval." });
         }
