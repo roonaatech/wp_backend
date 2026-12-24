@@ -532,7 +532,7 @@ exports.updateUser = async (req, res) => {
             }
         }
 
-        const logDesc = changedFields.length > 0 
+        const logDesc = changedFields.length > 0
             ? `Updated staff profile for ${updatedUser.firstname} ${updatedUser.lastname}: ${changedFields.join('; ')}`
             : `Updated user account for ${updatedUser.firstname} ${updatedUser.lastname}`;
 
@@ -892,8 +892,42 @@ exports.getAllUsers = async (req, res) => {
                         ]
                     });
                 } else if (s === 'unapproved') {
+                    // Match frontend Pending HR Approval logic:
+                    // Not Pending_Candidate, AND either no leaves assigned OR (Pending_HR_Approval with missing required details)
+                    const leaveTypesTable = db.user_leave_types.getTableName();
                     profileConditions.push({
-                        '$profile_info.onboarding_status$': 'Pending_HR_Approval'
+                        [Op.and]: [
+                            {
+                                [Op.or]: [
+                                    { '$profile_info.onboarding_status$': null },
+                                    { '$profile_info.onboarding_status$': { [Op.ne]: 'Pending_Candidate' } }
+                                ]
+                            },
+                            {
+                                [Op.or]: [
+                                    db.sequelize.literal(`NOT EXISTS (SELECT 1 FROM \`${leaveTypesTable}\` ult WHERE ult.user_id = \`${TblStaff.name}\`.\`staffid\`)`),
+                                    {
+                                        [Op.and]: [
+                                            { '$profile_info.onboarding_status$': 'Pending_HR_Approval' },
+                                            {
+                                                [Op.or]: [
+                                                    { email: null },
+                                                    { email: '' },
+                                                    { role: null },
+                                                    { role: 0 },
+                                                    { approving_manager_id: null },
+                                                    { '$profile_info.date_of_joining$': null },
+                                                    { work_mode: null },
+                                                    { work_mode: '' },
+                                                    { employment_type: null },
+                                                    { employment_type: '' }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
                     });
                 } else if (s === 'update_required') {
                     // Users missing any of: gender, reporting manager, email, date of birth, or declaration
@@ -1970,7 +2004,7 @@ exports.getMonthlySummary = async (req, res) => {
                     const h = Math.floor(diffMins / 60);
                     const min = diffMins % 60;
                     durHours = h > 0 && min > 0 ? `${h}h ${min}m` : (h > 0 ? `${h}h` : (min > 0 ? `${min}m` : '< 1m'));
-                    
+
                     const f2 = formatDateInTimezone(log.check_out_time, reportTz);
                     t2 = f2 ? f2.split(' ')[1].substring(0, 5) : '';
                     durationStr = t1 && t2 ? `${t1} to ${t2} (${durHours})` : durHours;
@@ -2040,11 +2074,11 @@ exports.getMonthlySummary = async (req, res) => {
                     }
                     current.setDate(current.getDate() + 1);
                 }
-                
+
                 if (leave.is_half_day && actualDays > 0) {
                     actualDays = actualDays - 0.5;
                 }
-                
+
                 staffMap[sid].leave_days += actualDays;
                 if (actualDays > 0) {
                     staffMap[sid].records.push({
@@ -2096,7 +2130,7 @@ exports.getMonthlySummary = async (req, res) => {
                             date: to.date,
                             start_time: to.start_time,
                             end_time: to.end_time,
-                            duration: `${to.start_time.substring(0,5)} to ${to.end_time.substring(0,5)} (${formatMins(mins)})`,
+                            duration: `${to.start_time.substring(0, 5)} to ${to.end_time.substring(0, 5)} (${formatMins(mins)})`,
                             detail: to.reason || 'N/A'
                         });
                     }
@@ -2140,12 +2174,12 @@ exports.getMonthlySummary = async (req, res) => {
                         };
                         let timeStr = "";
                         try {
-                           const d1 = new Date(od.start_time);
-                           const d2 = new Date(od.end_time);
-                           const t1 = `${String(d1.getHours()).padStart(2, '0')}:${String(d1.getMinutes()).padStart(2, '0')}`;
-                           const t2 = `${String(d2.getHours()).padStart(2, '0')}:${String(d2.getMinutes()).padStart(2, '0')}`;
-                           timeStr = `${t1} to ${t2} `;
-                        } catch(e) {}
+                            const d1 = new Date(od.start_time);
+                            const d2 = new Date(od.end_time);
+                            const t1 = `${String(d1.getHours()).padStart(2, '0')}:${String(d1.getMinutes()).padStart(2, '0')}`;
+                            const t2 = `${String(d2.getHours()).padStart(2, '0')}:${String(d2.getMinutes()).padStart(2, '0')}`;
+                            timeStr = `${t1} to ${t2} `;
+                        } catch (e) { }
                         staffMap[sid].records.push({
                             type: 'On-Duty',
                             date: dStr,
@@ -2223,7 +2257,7 @@ exports.getMonthlySummary = async (req, res) => {
         // Convert to array and format hours
         const summary = Object.values(staffMap).map(s => {
             const presentDays = s.attendance_dates ? s.attendance_dates.size : 0;
-            
+
             // Sort individual attendance records chronologically
             s.attendance_records.sort((a, b) => {
                 const da = a.date || '';
@@ -2422,7 +2456,7 @@ exports.getMonthlySummary = async (req, res) => {
                 const minDate = attDates[0];
                 const maxDate = attDates[attDates.length - 1];
                 const dateRangeStr = minDate === maxDate ? minDate : `${minDate} to ${maxDate}`;
-                
+
                 const h = Math.floor(s.work_minutes / 60);
                 const m = s.work_minutes % 60;
                 const totalWorkDuration = h > 0 && m > 0 ? `${h}h ${m}m` : (h > 0 ? `${h}h` : (m > 0 ? `${m}m` : (s.attendance_records.length > 0 ? '< 1m' : '0h')));
@@ -3668,7 +3702,7 @@ exports.getUserYearlyHistory = async (req, res) => {
         // On-Duty
         const [sUTC] = getUTCBounds(firstDayStr, calTz);
         const [, eUTC] = getUTCBounds(lastDayStr, calTz);
-        
+
         const onDutyWhere = {
             status: 'Approved',
             staff_id: targetUserId,
@@ -3867,12 +3901,12 @@ exports.getUserAttendanceHistory = async (req, res) => {
         // Today (in app timezone) so the frontend does not flag future days as absent
         const todayStr = getDateInTimezone(new Date(), calTz);
 
-        res.send({ 
-            present, 
-            excused: Array.from(excusedSet), 
-            holidays, 
-            holidaysMap: Object.fromEntries(holidaysMap), 
-            today: todayStr 
+        res.send({
+            present,
+            excused: Array.from(excusedSet),
+            holidays,
+            holidaysMap: Object.fromEntries(holidaysMap),
+            today: todayStr
         });
     } catch (error) {
         console.error('Error fetching attendance history:', error);
@@ -4608,8 +4642,8 @@ exports.getStaffChangeHistory = async (req, res) => {
                 createdAt: raw.createdAt,
                 changer: {
                     id: raw.admin_id,
-                    name: isSelf 
-                        ? `${targetUser.firstname} ${targetUser.lastname} (Self)` 
+                    name: isSelf
+                        ? `${targetUser.firstname} ${targetUser.lastname} (Self)`
                         : (admin ? `${admin.firstname} ${admin.lastname}` : `Admin #${raw.admin_id}`),
                     email: admin?.email || null,
                     role: isSelf ? 'Employee (Self)' : (adminRoleName || 'Administrator'),
