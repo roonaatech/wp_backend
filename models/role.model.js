@@ -126,6 +126,12 @@ module.exports = (sequelize, Sequelize) => {
             defaultValue: false,
             comment: 'Can view and configure system modules'
         },
+        can_manage_crons: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Can manage cron job schedules and view cron audit logs'
+        },
         can_manage_email_settings: {
             type: Sequelize.BOOLEAN,
             allowNull: false,

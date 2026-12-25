@@ -411,7 +411,7 @@ exports.onboardEmployee = async (req, res) => {
                         </div>
                         <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8;">
                             <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
-                            <p style="margin: 5px 0 0;">WorkPulse Security Team © 2026</p>
+                            <p style="margin: 5px 0 0;">WorkPulse Security Team © ${new Date().getFullYear()}</p>
                         </div>
                     </div>
                 `;
@@ -1544,7 +1544,7 @@ exports.inviteCandidate = async (req, res) => {
                 </p>
                 <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8; margin-top: 25px;">
                     <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
-                    <p style="margin: 5px 0 0;">WorkPulse Security Team © 2026</p>
+                    <p style="margin: 5px 0 0;">WorkPulse Security Team © ${new Date().getFullYear()}</p>
                 </div>
             </div>
         `;
@@ -2037,7 +2037,7 @@ exports.approveCandidateOnboarding = async (req, res) => {
                     </div>
                     <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8;">
                         <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
-                        <p style="margin: 5px 0 0;">WorkPulse Security Team © 2026</p>
+                        <p style="margin: 5px 0 0;">WorkPulse Security Team © ${new Date().getFullYear()}</p>
                     </div>
                 </div>
             `;
@@ -2117,7 +2117,7 @@ exports.resendWelcomeEmail = async (req, res) => {
                 </div>
                 <div style="border-top: 1px solid #f1f5f9; padding-top: 20px; text-align: center; font-size: 11px; color: #94a3b8;">
                     <p style="margin: 0;">If you have any questions or require assistance, please contact the HR Department.</p>
-                    <p style="margin: 5px 0 0;">WorkPulse Security Team © 2026</p>
+                    <p style="margin: 5px 0 0;">WorkPulse Security Team © ${new Date().getFullYear()}</p>
                 </div>
             </div>
         `;

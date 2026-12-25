@@ -2,6 +2,7 @@ const seedTemplates = require("./seed_templates");
 const seedBirthdayTemplates = require("./seed_birthday_template");
 const seedAnniversaryTemplates = require("./seed_anniversary_template");
 const seedTimeOffTemplates = require("./seed_timeoff_templates");
+const seedNewYearTemplate = require("./seed_new_year_template");
 const seedRoles = require("./seed_roles");
 const seedLeaveTypes = require("./seed_leave_types");
 const seedSettings = require("./seed_settings");
@@ -21,6 +22,7 @@ async function run() {
         await seedBirthdayTemplates();
         await seedAnniversaryTemplates();
         await seedTimeOffTemplates();
+        await seedNewYearTemplate();
 
         console.log("\n--- Seeding Settings ---");
         await seedSettings();

@@ -4,6 +4,7 @@ const LeaveType = db.leave_types;
 const LeaveRequest = db.leave_requests;
 const { Op } = require("sequelize");
 const { logActivity, getClientIp, getUserAgent } = require("../utils/activity.logger");
+const { getAppTimezone, getDateInTimezone } = require("../utils/timezone.util");
 
 // Get all leave types for a user
 exports.getUserLeaveTypes = async (req, res) => {
@@ -16,19 +17,18 @@ exports.getUserLeaveTypes = async (req, res) => {
             where: { user_id: userId }
         });
 
-        // Get approved/pending leaves for this user in the current year to calculate days used
-        const currentYear = new Date().getFullYear();
-        const yearStart = new Date(`${currentYear}-01-01`);
-        const yearEnd = new Date(`${currentYear}-12-31`);
+        // Get approved/pending leaves overlapping the current year (app timezone, handles cross-year leaves)
+        const appTz = await getAppTimezone();
+        const currentYear = parseInt(String(getDateInTimezone(new Date(), appTz)).split('-')[0], 10);
+        const yearStartStr = `${currentYear}-01-01`;
+        const yearEndStr = `${currentYear}-12-31`;
 
         const usedLeaves = await LeaveRequest.findAll({
             where: {
                 staff_id: userId,
                 status: { [Op.in]: ['Pending', 'Approved', 'Active'] },
-                start_date: {
-                    [Op.gte]: yearStart,
-                    [Op.lte]: yearEnd
-                }
+                start_date: { [Op.lte]: yearEndStr },
+                end_date: { [Op.gte]: yearStartStr }
             }
         });
 
@@ -44,8 +44,12 @@ exports.getUserLeaveTypes = async (req, res) => {
                 return new Date(dateStr);
             };
 
-            const start = parseDate(leave.start_date);
-            const end = parseDate(leave.end_date);
+            const yearStartDate = parseDate(yearStartStr);
+            const yearEndDate = parseDate(yearEndStr);
+            let start = parseDate(leave.start_date);
+            let end = parseDate(leave.end_date);
+            if (start < yearStartDate) start = yearStartDate;
+            if (end > yearEndDate) end = yearEndDate;
             let count = 0;
             const current = new Date(start);
 

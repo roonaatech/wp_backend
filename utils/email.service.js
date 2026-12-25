@@ -112,6 +112,13 @@ class EmailService {
                 }
             }
 
+            // Ensure dynamic {{year}} variable in app timezone
+            const currentAppDate = timezoneUtil.getDateInTimezone(new Date(), timezone);
+            const currentAppYear = String(currentAppDate).split('-')[0] || String(new Date().getFullYear());
+            if (!formattedVariables.year) {
+                formattedVariables.year = currentAppYear;
+            }
+
             // Ensure aliases for period/dates if one is provided
             if (!formattedVariables.start_date && formattedVariables.start_time) {
                 formattedVariables.start_date = formattedVariables.start_time;
@@ -126,6 +133,9 @@ class EmailService {
                 subject = subject.replace(regex, formattedVariables[key]);
                 body = body.replace(regex, formattedVariables[key]);
             }
+
+            // Keep hardcoded copyright years (e.g. "© 2026 WorkPulse") automatically current
+            body = body.replace(/(&copy;|©)\s*20\d{2}/gi, `$1 ${currentAppYear}`);
 
             // Find user by primary email to check for secondary_email
             let userSecondaryEmail = null;

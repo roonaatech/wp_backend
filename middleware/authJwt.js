@@ -913,6 +913,20 @@ const authJwt = {
 
             const { key, category } = req.body || {};
             const isModule = category === 'modules' || (key && key.startsWith('module_'));
+            const CRON_SETTING_KEYS = new Set([
+                'enable_pending_request_reminders',
+                'pending_request_reminder_days',
+                'pending_request_reminder_schedule',
+                'enable_birthday_notifications',
+                'enable_birthday_wish_emails',
+                'birthday_notification_schedule',
+                'birthday_digest_recipient_roles',
+                'enable_anniversary_notifications',
+                'enable_anniversary_wish_emails',
+                'anniversary_notification_schedule',
+                'anniversary_digest_recipient_roles'
+            ]);
+            const isCronSetting = key && CRON_SETTING_KEYS.has(key);
 
             if (isModule) {
                 if (role.can_manage_modules == true) {
@@ -924,6 +938,11 @@ const authJwt = {
                 });
             }
 
+            if (isCronSetting && role.can_manage_crons == true) {
+                next();
+                return;
+            }
+
             if (role.can_manage_system_settings === 'all') {
                 next();
                 return;
@@ -931,6 +950,28 @@ const authJwt = {
 
             res.status(403).send({
                 message: "You don't have permission to manage system settings!"
+            });
+        } catch (error) {
+            console.error('Auth middleware error:', error);
+            return res.status(500).send({
+                message: "Unable to validate User role!"
+            });
+        }
+    },
+    canManageCrons: async (req, res, next) => {
+        try {
+            const role = await getRoleForRequest(req);
+            if (!role) {
+                return res.status(403).send({ message: "User or Role not found or account is inactive." });
+            }
+
+            if (role.can_manage_crons == true) {
+                next();
+                return;
+            }
+
+            res.status(403).send({
+                message: "You don't have permission to manage cron jobs or view cron audit logs!"
             });
         } catch (error) {
             console.error('Auth middleware error:', error);

@@ -3646,6 +3646,86 @@ exports.debugCalendarData = async (req, res) => {
     }
 };
 
+exports.getUserAvailableYears = async (req, res) => {
+    const LeaveRequest = db.leave_requests;
+    const OnDutyLog = db.on_duty_logs;
+    const TimeOffRequest = db.time_off_requests;
+    const AttendanceLog = db.attendance_logs;
+    const Staff = db.user;
+    const Role = db.roles;
+
+    try {
+        const targetUserId = parseInt(req.params.id, 10);
+        const requestorId = req.userId;
+
+        const requestor = await Staff.findByPk(requestorId);
+        const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
+        const isAdmin = userRole && userRole.can_manage_users === 'all';
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+
+        if (!canViewAll) {
+            const targetUser = await Staff.findByPk(targetUserId);
+            if (targetUser && targetUser.approving_manager_id !== requestorId && requestorId !== targetUserId) {
+                return res.status(403).send({ message: "Access denied. You can only view history for your reportees." });
+            }
+        }
+
+        const attendanceEnabled = await isAttendanceModuleEnabled();
+        const yearsSet = new Set();
+
+        const addYear = (val) => {
+            if (!val) return;
+            const d = new Date(val);
+            if (!isNaN(d.getTime())) {
+                const y = d.getFullYear();
+                if (y >= 2000 && y <= 2100) yearsSet.add(y);
+            } else {
+                const strMatch = String(val).match(/^(\d{4})/);
+                if (strMatch) {
+                    const y = parseInt(strMatch[1], 10);
+                    if (y >= 2000 && y <= 2100) yearsSet.add(y);
+                }
+            }
+        };
+
+        const [leaveRows, onDutyRows, timeOffRows, attendanceRows] = await Promise.all([
+            LeaveRequest.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['start_date', 'end_date'],
+                raw: true
+            }),
+            OnDutyLog.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['start_time'],
+                raw: true
+            }),
+            TimeOffRequest.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['date'],
+                raw: true
+            }),
+            attendanceEnabled
+                ? AttendanceLog.findAll({
+                    where: { staff_id: targetUserId },
+                    attributes: ['date', 'check_in_time'],
+                    raw: true
+                })
+                : Promise.resolve([])
+        ]);
+
+        leaveRows.forEach(r => { addYear(r.start_date); addYear(r.end_date); });
+        onDutyRows.forEach(r => addYear(r.start_time));
+        timeOffRows.forEach(r => addYear(r.date));
+        attendanceRows.forEach(r => { addYear(r.date || r.check_in_time); });
+
+        const years = Array.from(yearsSet).sort((a, b) => b - a);
+        return res.status(200).send({ years });
+    } catch (err) {
+        console.error('Error fetching available years for user:', err);
+        return res.status(500).send({ message: err.message || 'Failed to fetch available years.' });
+    }
+};
+
 exports.getUserYearlyHistory = async (req, res) => {
     console.log("=== getUserYearlyHistory hit ===", req.params.id, req.userId);
     const { Op } = require("sequelize");

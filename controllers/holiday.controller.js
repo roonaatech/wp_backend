@@ -266,3 +266,89 @@ exports.delete = async (req, res) => {
         });
     }
 };
+
+// Copy holidays from sourceYear to targetYear as inactive drafts (status = 0)
+exports.copyToYear = async (req, res) => {
+    try {
+        const sourceYear = parseInt(req.body.sourceYear, 10);
+        const targetYear = parseInt(req.body.targetYear, 10);
+
+        if (!sourceYear || !targetYear || isNaN(sourceYear) || isNaN(targetYear) || sourceYear === targetYear) {
+            return res.status(400).send({ message: "Valid distinct sourceYear and targetYear are required." });
+        }
+
+        const sourceHolidays = await Holiday.findAll({
+            where: {
+                status: 1,
+                holiday_date: {
+                    [Op.between]: [`${sourceYear}-01-01`, `${sourceYear}-12-31`]
+                }
+            },
+            order: [['holiday_date', 'ASC']],
+            raw: true
+        });
+
+        if (sourceHolidays.length === 0) {
+            return res.status(404).send({ message: `No active holidays found for ${sourceYear}.` });
+        }
+
+        let createdCount = 0;
+        let skippedCount = 0;
+        const now = new Date();
+
+        for (const h of sourceHolidays) {
+            const parts = String(h.holiday_date).split('T')[0].split('-');
+            if (parts.length !== 3) continue;
+            const month = parts[1];
+            const day = parts[2];
+
+            // Skip Feb 29 if targetYear is not a leap year
+            if (month === '02' && day === '29') {
+                const isLeap = (targetYear % 4 === 0 && targetYear % 100 !== 0) || targetYear % 400 === 0;
+                if (!isLeap) {
+                    skippedCount++;
+                    continue;
+                }
+            }
+
+            const newDate = `${targetYear}-${month}-${day}`;
+            const [, created] = await Holiday.findOrCreate({
+                where: { holiday_date: newDate },
+                defaults: {
+                    holiday_date: newDate,
+                    holiday_name: h.holiday_name,
+                    date_added: now,
+                    user_added: req.userId || 0,
+                    user_updated: req.userId || 0,
+                    status: 0 // Draft (inactive) so HR can review/adjust festival dates before activating
+                }
+            });
+
+            if (created) createdCount++;
+            else skippedCount++;
+        }
+
+        await logActivity({
+            admin_id: req.userId,
+            action: 'CREATE',
+            entity: 'Holiday',
+            entity_id: String(targetYear),
+            description: `Copied ${createdCount} holiday(s) from ${sourceYear} to ${targetYear} as inactive drafts (${skippedCount} skipped).`,
+            ip_address: getClientIp(req),
+            user_agent: getUserAgent(req)
+        });
+
+        return res.status(200).send({
+            message: `Copied ${createdCount} holiday(s) from ${sourceYear} to ${targetYear} as inactive drafts (${skippedCount} skipped).`,
+            createdCount,
+            skippedCount,
+            sourceYear,
+            targetYear
+        });
+    } catch (err) {
+        console.error("Error copying holidays to year:", err);
+        return res.status(500).send({
+            message: err.message || "Some error occurred while copying holidays."
+        });
+    }
+};
