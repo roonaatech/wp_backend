@@ -2145,3 +2145,57 @@ exports.resendWelcomeEmail = async (req, res) => {
         res.status(500).send({ message: err.message || "An error occurred while resending welcome email." });
     }
 };
+
+/**
+ * Check if a primary email is already assigned to an existing employee
+ * GET /api/onboarding/check-email?email=...&excludeId=...
+ */
+exports.checkEmailAvailability = async (req, res) => {
+    try {
+        const rawEmail = (req.query.email || '').trim();
+        const excludeId = req.query.excludeId ? parseInt(req.query.excludeId, 10) : null;
+
+        if (!rawEmail) {
+            return res.status(200).send({ available: true });
+        }
+
+        const whereClause = {
+            [Op.and]: [
+                db.sequelize.where(
+                    db.sequelize.fn('LOWER', db.sequelize.col('email')),
+                    rawEmail.toLowerCase()
+                )
+            ]
+        };
+
+        if (excludeId && !isNaN(excludeId)) {
+            whereClause[Op.and].push({ staffid: { [Op.ne]: excludeId } });
+        }
+
+        const existingUser = await User.findOne({
+            where: whereClause,
+            attributes: ['staffid', 'firstname', 'lastname', 'email', 'active', 'role']
+        });
+
+        if (!existingUser) {
+            return res.status(200).send({ available: true });
+        }
+
+        const userRole = existingUser.role ? await Role.findByPk(existingUser.role, { attributes: ['display_name', 'name'] }) : null;
+
+        return res.status(200).send({
+            available: false,
+            existingUser: {
+                staffid: existingUser.staffid,
+                firstname: existingUser.firstname,
+                lastname: existingUser.lastname,
+                email: existingUser.email,
+                active: existingUser.active,
+                role_name: userRole ? (userRole.display_name || userRole.name) : null
+            }
+        });
+    } catch (err) {
+        console.error("Error checking email availability:", err);
+        return res.status(500).send({ message: err.message || "Error checking email availability." });
+    }
+};

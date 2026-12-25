@@ -26,6 +26,13 @@ module.exports = function (app) {
         limits: { fileSize: 100 * 1024 * 1024 } // 100MB limit
     });
 
+    // Check if primary email is already assigned to another employee
+    app.get(
+        "/api/onboarding/check-email",
+        [authJwt.verifyToken, authJwt.canManageOnboardingOrUsers],
+        controller.checkEmailAvailability
+    );
+
     // Onboard Employee (Admin/HR only)
     app.post(
         "/api/onboarding/employee", 
