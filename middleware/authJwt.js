@@ -444,10 +444,11 @@ const canViewUsers = async (req, res, next) => {
             return res.status(403).send({ message: "User or Role not found or account is inactive." });
         }
 
-        // Allow if user has view OR manage permission
+        // Allow if user has view OR manage OR onboarding permission
         if (
             role.can_view_users === 'all' || role.can_view_users === 'subordinates' ||
-            role.can_manage_users === 'all' || role.can_manage_users === 'subordinates'
+            role.can_manage_users === 'all' || role.can_manage_users === 'subordinates' ||
+            role.can_manage_onboarding === true
         ) {
             next();
             return;
