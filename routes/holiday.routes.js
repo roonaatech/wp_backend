@@ -66,24 +66,6 @@ module.exports = function (app) {
 
     /**
      * @swagger
-     * /api/holidays/copy-to-year:
-     *   post:
-     *     summary: Copy holidays from one year to another as inactive drafts
-     *     tags: [Holidays]
-     *     security:
-     *       - ApiKeyAuth: []
-     *     responses:
-     *       200:
-     *         description: Holidays copied successfully
-     */
-    app.post(
-        "/api/holidays/copy-to-year",
-        [authJwt.verifyToken, authJwt.canManageHolidays],
-        controller.copyToYear
-    );
-
-    /**
-     * @swagger
      * /api/holidays/{date}:
      *   get:
      *     summary: Get single holiday by date
