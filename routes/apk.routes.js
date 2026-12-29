@@ -326,19 +326,19 @@ module.exports = function (app) {
     // Parse APK to extract version info (for auto-populating version field)
     app.post(
         "/api/apk/parse",
-        [authJwt.verifyToken, authJwt.isAdmin, tempUpload.single("file")],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution, tempUpload.single("file")],
         controller.parseApk
     );
 
     app.post(
         "/api/apk/upload",
-        [authJwt.verifyToken, authJwt.isAdmin, upload.single("file")],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution, upload.single("file")],
         controller.uploadApk
     );
 
     app.get(
         "/api/apk/list",
-        [authJwt.verifyToken, authJwt.isAdmin],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution],
         controller.getAllApks
     );
 
@@ -360,19 +360,19 @@ module.exports = function (app) {
 
     app.delete(
         "/api/apk/:id",
-        [authJwt.verifyToken, authJwt.isAdmin],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution],
         controller.deleteApk
     );
 
     app.put(
         "/api/apk/:id/visibility",
-        [authJwt.verifyToken, authJwt.isAdmin],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution],
         controller.updateVisibility
     );
 
     app.put(
         "/api/apk/:id/release-notes",
-        [authJwt.verifyToken, authJwt.isAdmin],
+        [authJwt.verifyToken, authJwt.canManageAppDistribution],
         controller.updateReleaseNotes
     );
 };

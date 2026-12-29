@@ -443,6 +443,8 @@ module.exports = function (app) {
      */
     app.get("/api/admin/users/:id/attendance-history", [verifyToken, authJwt.canViewUsers], controller.getUserAttendanceHistory);
 
+    app.get("/api/admin/users/:id/available-years", [verifyToken, authJwt.canViewUsers], controller.getUserAvailableYears);
+
     /**
      * @swagger
      * /api/admin/users/{id}:

@@ -92,6 +92,12 @@ db.time_off_requests.belongsTo(db.user, { foreignKey: 'manager_id', as: 'approve
 // System Settings
 db.settings = require("./setting.model.js")(sequelize, Sequelize);
 
+// Cron Job Audit Logs
+db.cron_job_logs = require("./cron_job_log.model.js")(sequelize, Sequelize);
+db.cron_job_log_entries = require("./cron_job_log_entry.model.js")(sequelize, Sequelize);
+db.cron_job_logs.hasMany(db.cron_job_log_entries, { foreignKey: 'cron_log_id', as: 'entries', onDelete: 'CASCADE' });
+db.cron_job_log_entries.belongsTo(db.cron_job_logs, { foreignKey: 'cron_log_id', as: 'cron_log' });
+
 // Onboarding / Employee Joining Profile Models
 db.employee_profiles = require("./employee_profile.model.js")(sequelize, Sequelize);
 db.employee_educations = require("./employee_education.model.js")(sequelize, Sequelize);

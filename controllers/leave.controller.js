@@ -18,6 +18,17 @@ const {
     toDateString
 } = require("../utils/holiday.helper");
 const { checkLeaveConflict } = require("../utils/eventOverlap.util");
+const { getDateInTimezone } = require("../utils/timezone.util");
+
+const clampRangeToYear = (startVal, endVal, yearStartStr, yearEndStr) => {
+    const s = toDateString(startVal);
+    const e = toDateString(endVal);
+    if (!s || !e) return null;
+    const clampedStart = s < yearStartStr ? yearStartStr : s;
+    const clampedEnd = e > yearEndStr ? yearEndStr : e;
+    if (clampedStart > clampedEnd) return null;
+    return [clampedStart, clampedEnd];
+};
 
 // Helper to get application timezone
 const getAppTimezone = async () => {
@@ -156,31 +167,37 @@ exports.applyLeave = async (req, res) => {
                 });
             }
 
-            // 2. Get already used/pending days for this year
-            const year = new Date(start_date).getFullYear();
+            // 2. Get already used/pending days overlapping this year (handles cross-year leaves)
+            const year = parseInt(String(toDateString(start_date)).split('-')[0], 10);
+            const yearStartStr = `${year}-01-01`;
+            const yearEndStr = `${year}-12-31`;
             const yearHolidays = await getActiveHolidaysSetForYear(year);
             const usedLeaves = await LeaveRequest.findAll({
                 where: {
                     staff_id: req.userId,
                     leave_type: leave_type,
                     status: { [Op.in]: ['Approved', 'Pending'] },
-                    start_date: {
-                        [Op.gte]: `${year}-01-01`,
-                        [Op.lte]: `${year}-12-31`
-                    }
+                    start_date: { [Op.lte]: yearEndStr },
+                    end_date: { [Op.gte]: yearStartStr }
                 }
             });
 
             let usedDaysCount = 0;
             usedLeaves.forEach(leave => {
-                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
+                const clamped = clampRangeToYear(leave.start_date, leave.end_date, yearStartStr, yearEndStr);
+                if (!clamped) return;
+                let days = calculateLeaveDays(clamped[0], clamped[1], yearHolidays);
                 if (leave.is_half_day && days > 0) {
                     days -= 0.5;
                 }
                 usedDaysCount += days;
             });
 
-            const totalProjectedDays = usedDaysCount + requestedDays;
+            const reqClamped = clampRangeToYear(start_date, end_date, yearStartStr, yearEndStr);
+            const requestedDaysInYear = reqClamped
+                ? Math.max(0, calculateLeaveDays(reqClamped[0], reqClamped[1], yearHolidays) - (is_half_day ? 0.5 : 0))
+                : requestedDays;
+            const totalProjectedDays = usedDaysCount + requestedDaysInYear;
 
             if (totalProjectedDays > allowedDays) {
                 // Get user's manager name
@@ -1578,9 +1595,14 @@ exports.getUserLeaveBalance = async (req, res) => {
 
         console.log(`[BALANCE] User gender: ${user.gender}`);
 
-        const currentYear = new Date().getFullYear();
-        const yearStart = new Date(`${currentYear}-01-01`);
-        const yearEnd = new Date(`${currentYear}-12-31`);
+        const appTz = await getAppTimezone();
+        const currentYear = parseInt(String(getDateInTimezone(new Date(), appTz)).split('-')[0], 10);
+        const requestedYear = parseInt(req.query.year, 10);
+        const targetYear = (Number.isInteger(requestedYear) && requestedYear >= 2000 && requestedYear <= 2100)
+            ? requestedYear
+            : currentYear;
+        const yearStartStr = `${targetYear}-01-01`;
+        const yearEndStr = `${targetYear}-12-31`;
 
         // Only consider leave types explicitly assigned to user in user_leave_types
         const LeaveType = db.leave_types;
@@ -1591,7 +1613,7 @@ exports.getUserLeaveBalance = async (req, res) => {
             include: [{ model: LeaveType, as: 'leave_type', where: { status: true } }]
         });
 
-        const yearHolidays = await getActiveHolidaysSetForYear(currentYear);
+        const yearHolidays = await getActiveHolidaysSetForYear(targetYear);
         const balances = [];
         for (const ult of assignedLeaveTypes) {
             const leaveType = ult.leave_type;
@@ -1602,22 +1624,22 @@ exports.getUserLeaveBalance = async (req, res) => {
                 continue;
             }
 
-            // Get approved/active/pending leaves for this user, leave type, and CURRENT YEAR only
+            // Get approved/active/pending leaves overlapping TARGET YEAR (handles cross-year leaves)
             const usedLeaves = await LeaveRequest.findAll({
                 where: {
                     staff_id: userId,
                     leave_type: leaveType.name,
                     status: { [Op.in]: ['Pending', 'Approved', 'Active'] },
-                    start_date: {
-                        [Op.gte]: yearStart,
-                        [Op.lte]: yearEnd
-                    }
+                    start_date: { [Op.lte]: yearEndStr },
+                    end_date: { [Op.gte]: yearStartStr }
                 }
             });
 
             let daysUsed = 0;
             usedLeaves.forEach(leave => {
-                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
+                const clamped = clampRangeToYear(leave.start_date, leave.end_date, yearStartStr, yearEndStr);
+                if (!clamped) return;
+                let days = calculateLeaveDays(clamped[0], clamped[1], yearHolidays);
                 if (leave.is_half_day && days > 0) {
                     days -= 0.5;
                 }
@@ -1634,12 +1656,12 @@ exports.getUserLeaveBalance = async (req, res) => {
                 balance: balance
             });
 
-            console.log(`[BALANCE] ${leaveType.name}: used=${daysUsed}, allowed=${ult.days_allowed}, balance=${balance}`);
+            console.log(`[BALANCE] (${targetYear}) ${leaveType.name}: used=${daysUsed}, allowed=${ult.days_allowed}, balance=${balance}`);
         }
 
         res.status(200).send({
             leaveTypes: balances,
-            year: currentYear
+            year: targetYear
         });
     } catch (error) {
         console.error('[BALANCE] Error fetching user leave balance:', error);
@@ -1823,9 +1845,10 @@ exports.getMyLeaveBalance = async (req, res) => {
 
         console.log(`[MY-BALANCE] User gender: ${user.gender}`);
 
-        const currentYear = new Date().getFullYear();
-        const yearStart = new Date(`${currentYear}-01-01`);
-        const yearEnd = new Date(`${currentYear}-12-31`);
+        const appTz = await getAppTimezone();
+        const currentYear = parseInt(String(getDateInTimezone(new Date(), appTz)).split('-')[0], 10);
+        const yearStartStr = `${currentYear}-01-01`;
+        const yearEndStr = `${currentYear}-12-31`;
 
         // Only consider leave types assigned to user in user_leave_types
         const UserLeaveType = db.user_leave_types;
@@ -1842,22 +1865,22 @@ exports.getMyLeaveBalance = async (req, res) => {
             if (leaveType.gender_restriction && leaveType.gender_restriction.length > 0 && !leaveType.gender_restriction.includes(user.gender)) {
                 continue;
             }
-            // Get approved/active leaves for this user, leave type, and CURRENT YEAR only
+            // Get approved/active leaves overlapping CURRENT YEAR (handles cross-year leaves)
             const usedLeaves = await LeaveRequest.findAll({
                 where: {
                     staff_id: userId,
                     leave_type: leaveType.name,
                     status: { [Op.in]: ['Pending', 'Approved', 'Active'] },
-                    start_date: {
-                        [Op.gte]: yearStart,
-                        [Op.lte]: yearEnd
-                    }
+                    start_date: { [Op.lte]: yearEndStr },
+                    end_date: { [Op.gte]: yearStartStr }
                 }
             });
-            // Calculate total days used
+            // Calculate total days used within current year
             let daysUsed = 0;
             usedLeaves.forEach(leave => {
-                let days = calculateLeaveDays(leave.start_date, leave.end_date, yearHolidays);
+                const clamped = clampRangeToYear(leave.start_date, leave.end_date, yearStartStr, yearEndStr);
+                if (!clamped) return;
+                let days = calculateLeaveDays(clamped[0], clamped[1], yearHolidays);
                 if (leave.is_half_day && days > 0) {
                     days -= 0.5;
                 }

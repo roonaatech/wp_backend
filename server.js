@@ -63,6 +63,7 @@ require('./routes/apk.routes')(app);
 require('./routes/debug.routes')(app);
 require('./routes/email.routes')(app);
 require('./routes/setting.routes')(app);
+require('./routes/cron_log.routes')(app);
 require('./routes/timeoff.routes')(app);
 require('./routes/onboarding.routes')(app);
 require('./routes/attendance.routes')(app);

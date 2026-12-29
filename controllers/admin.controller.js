@@ -523,7 +523,7 @@ exports.updateUser = async (req, res) => {
                 const EmployeeProfile = db.employee_profiles;
                 const profile = await EmployeeProfile.findOne({ where: { staff_id: targetUser.staffid } });
                 if (profile && (profile.onboarding_status === 'Pending_HR_Approval' || profile.onboarding_status === 'Pending_Candidate')) {
-                    if (profile.consent_given) {
+                    if (profile.consent_given || profile.signature_path) {
                         await profile.update({ onboarding_status: 'Completed' });
                     }
                 }
@@ -939,9 +939,23 @@ exports.getAllUsers = async (req, res) => {
                             { email: null },
                             { email: '' },
                             { '$profile_info.date_of_birth$': null },
-                            { '$profile_info.consent_given$': null },
-                            { '$profile_info.consent_given$': false },
-                            { '$profile_info.consent_given$': 0 },
+                            {
+                                [Op.and]: [
+                                    {
+                                        [Op.or]: [
+                                            { '$profile_info.consent_given$': null },
+                                            { '$profile_info.consent_given$': false },
+                                            { '$profile_info.consent_given$': 0 }
+                                        ]
+                                    },
+                                    {
+                                        [Op.or]: [
+                                            { '$profile_info.signature_path$': null },
+                                            { '$profile_info.signature_path$': '' }
+                                        ]
+                                    }
+                                ]
+                            },
                             { '$profile_info.onboarding_status$': 'Pending_Candidate' },
                             // Users with no employee_profiles row (date_of_birth/declaration definitely missing)
                             { '$profile_info.id$': null }
@@ -977,7 +991,7 @@ exports.getAllUsers = async (req, res) => {
             where: whereClause,
             attributes: ['staffid', 'userid', 'firstname', 'lastname', 'email', 'secondary_email', 'role', 'active', 'approving_manager_id', 'admin', 'gender', 'last_login', 'face_image_path', 'face_registered_at', 'work_mode', 'hybrid_office_days', 'employment_type'],
             include: [
-                { model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'date_of_birth', 'date_of_joining'] },
+                { model: EmployeeProfile, as: 'profile_info', required: false, attributes: ['id', 'image_path', 'onboarding_status', 'consent_given', 'signature_path', 'date_of_birth', 'date_of_joining'] },
                 { model: db.employee_documents, as: 'documents', required: false, where: { document_type: 'photo' }, attributes: ['id', 'file_path', 'document_type'] }
             ],
             distinct: true,
@@ -3643,6 +3657,86 @@ exports.debugCalendarData = async (req, res) => {
         res.status(500).send({
             message: error.message || "Error in debug calendar data."
         });
+    }
+};
+
+exports.getUserAvailableYears = async (req, res) => {
+    const LeaveRequest = db.leave_requests;
+    const OnDutyLog = db.on_duty_logs;
+    const TimeOffRequest = db.time_off_requests;
+    const AttendanceLog = db.attendance_logs;
+    const Staff = db.user;
+    const Role = db.roles;
+
+    try {
+        const targetUserId = parseInt(req.params.id, 10);
+        const requestorId = req.userId;
+
+        const requestor = await Staff.findByPk(requestorId);
+        const userRole = requestor?.role ? await Role.findByPk(requestor.role) : null;
+        const isAdmin = userRole && userRole.can_manage_users === 'all';
+        const canViewAll = userRole && (userRole.can_view_users === 'all' || userRole.can_view_reports === 'all' || userRole.can_manage_schedule === 'all' || isAdmin);
+
+        if (!canViewAll) {
+            const targetUser = await Staff.findByPk(targetUserId);
+            if (targetUser && targetUser.approving_manager_id !== requestorId && requestorId !== targetUserId) {
+                return res.status(403).send({ message: "Access denied. You can only view history for your reportees." });
+            }
+        }
+
+        const attendanceEnabled = await isAttendanceModuleEnabled();
+        const yearsSet = new Set();
+
+        const addYear = (val) => {
+            if (!val) return;
+            const d = new Date(val);
+            if (!isNaN(d.getTime())) {
+                const y = d.getFullYear();
+                if (y >= 2000 && y <= 2100) yearsSet.add(y);
+            } else {
+                const strMatch = String(val).match(/^(\d{4})/);
+                if (strMatch) {
+                    const y = parseInt(strMatch[1], 10);
+                    if (y >= 2000 && y <= 2100) yearsSet.add(y);
+                }
+            }
+        };
+
+        const [leaveRows, onDutyRows, timeOffRows, attendanceRows] = await Promise.all([
+            LeaveRequest.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['start_date', 'end_date'],
+                raw: true
+            }),
+            OnDutyLog.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['start_time'],
+                raw: true
+            }),
+            TimeOffRequest.findAll({
+                where: { staff_id: targetUserId },
+                attributes: ['date'],
+                raw: true
+            }),
+            attendanceEnabled
+                ? AttendanceLog.findAll({
+                    where: { staff_id: targetUserId },
+                    attributes: ['date', 'check_in_time'],
+                    raw: true
+                })
+                : Promise.resolve([])
+        ]);
+
+        leaveRows.forEach(r => { addYear(r.start_date); addYear(r.end_date); });
+        onDutyRows.forEach(r => addYear(r.start_time));
+        timeOffRows.forEach(r => addYear(r.date));
+        attendanceRows.forEach(r => { addYear(r.date || r.check_in_time); });
+
+        const years = Array.from(yearsSet).sort((a, b) => b - a);
+        return res.status(200).send({ years });
+    } catch (err) {
+        console.error('Error fetching available years for user:', err);
+        return res.status(500).send({ message: err.message || 'Failed to fetch available years.' });
     }
 };
 
