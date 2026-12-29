@@ -979,6 +979,28 @@ const authJwt = {
                 message: "Unable to validate User role!"
             });
         }
+    },
+    canManageAppDistribution: async (req, res, next) => {
+        try {
+            const role = await getRoleForRequest(req);
+            if (!role) {
+                return res.status(403).send({ message: "User or Role not found or account is inactive." });
+            }
+
+            if (role.can_manage_app_distribution == true) {
+                next();
+                return;
+            }
+
+            res.status(403).send({
+                message: "You don't have permission to manage App Distribution!"
+            });
+        } catch (error) {
+            console.error('Auth middleware error:', error);
+            return res.status(500).send({
+                message: "Unable to validate User role!"
+            });
+        }
     }
 };
 module.exports = authJwt;

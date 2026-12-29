@@ -132,6 +132,12 @@ module.exports = (sequelize, Sequelize) => {
             defaultValue: false,
             comment: 'Can manage cron job schedules and view cron audit logs'
         },
+        can_manage_app_distribution: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+            comment: 'Can upload new APK versions, edit release notes, toggle visibility, view version history, and delete APK versions'
+        },
         can_manage_email_settings: {
             type: Sequelize.BOOLEAN,
             allowNull: false,
