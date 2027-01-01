@@ -612,6 +612,8 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             });
         }
 
+        const previousManagerId = user.approving_manager_id;
+
         // Update core user
         const updateUserData = {
             firstname,
@@ -1077,6 +1079,17 @@ exports.updateEmployeeExtendedProfile = async (req, res) => {
             ip_address: getClientIp(req),
             user_agent: getUserAgent(req)
         });
+
+        // Notify employee and new manager if reporting manager changed
+        if (updateUserData.approving_manager_id && parseInt(previousManagerId || 0, 10) !== parseInt(updateUserData.approving_manager_id, 10)) {
+            const { notifyManagerChange } = require("../utils/seed_manager_change_templates");
+            notifyManagerChange({
+                employee: { ...user.toJSON(), email: updateUserData.email, firstname: updateUserData.firstname, lastname: updateUserData.lastname },
+                oldManagerId: previousManagerId,
+                newManagerId: updateUserData.approving_manager_id,
+                changedByUserId: req.userId
+            });
+        }
 
         res.status(200).send({ message: "Employee profile successfully updated." });
 
@@ -1882,13 +1895,15 @@ exports.approveCandidateOnboarding = async (req, res) => {
 
         const oldPersonalEmail = user.email;
         const newSecondaryEmail = oldPersonalEmail !== email ? oldPersonalEmail : user.secondary_email;
+        const prevManagerIdOnApprove = user.approving_manager_id;
+        const nextManagerIdOnApprove = approving_manager_id ? parseInt(approving_manager_id) : null;
 
         // Update user to have credentials and assigned role
         await user.update({
             email,
             secondary_email: newSecondaryEmail,
             role: roleInt,
-            approving_manager_id: approving_manager_id ? parseInt(approving_manager_id) : null,
+            approving_manager_id: nextManagerIdOnApprove,
             abis_access: abis_access === 'true' || abis_access === true,
             work_mode: selectedWorkMode,
             hybrid_office_days: validHybridDays,
@@ -2047,6 +2062,17 @@ exports.approveCandidateOnboarding = async (req, res) => {
             }
         } catch (emailErr) {
             console.error("Failed to send welcome email upon approval:", emailErr);
+        }
+
+        // Notify employee and new manager if reporting manager changed during approval
+        if (nextManagerIdOnApprove && parseInt(prevManagerIdOnApprove || 0, 10) !== nextManagerIdOnApprove) {
+            const { notifyManagerChange } = require("../utils/seed_manager_change_templates");
+            notifyManagerChange({
+                employee: user,
+                oldManagerId: prevManagerIdOnApprove,
+                newManagerId: nextManagerIdOnApprove,
+                changedByUserId: req.userId
+            });
         }
 
         res.status(200).send({

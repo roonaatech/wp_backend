@@ -514,8 +514,21 @@ exports.updateUser = async (req, res) => {
             updateData.password = bcrypt.hashSync(password, 8);
         }
 
+        const previousManagerId = targetUser.approving_manager_id;
+
         // Update user
         const updatedUser = await targetUser.update(updateData);
+
+        // Notify employee and new manager if reporting manager changed
+        if (updatedUser.approving_manager_id && parseInt(previousManagerId || 0, 10) !== parseInt(updatedUser.approving_manager_id, 10)) {
+            const { notifyManagerChange } = require('../utils/seed_manager_change_templates');
+            notifyManagerChange({
+                employee: updatedUser,
+                oldManagerId: previousManagerId,
+                newManagerId: updatedUser.approving_manager_id,
+                changedByUserId: req.userId
+            });
+        }
 
         // If the user's onboarding was pending HR approval and role is now assigned, complete onboarding status
         if (updateData.role && updateData.approving_manager_id) {
